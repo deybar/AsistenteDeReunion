@@ -1,36 +1,53 @@
 """
-Ventana Flotante del Asistente de Reuniones (PyQt6).
-Diseño Zen / HUD Cápsula Minimalista con visualizador de audio reactivo en tiempo real.
-Permite alternar entre Modo HUD Discreto (cero distracción visual, solo onda y cronómetro)
-y Modo Expandido con la transcripción completa en vivo y botón para Generar Minuta.
+Ventana Flotante Compacta del Asistente de Reuniones (PyQt6).
+Diseño HUD Cápsula Minimalista sin visor de transcripción en tiempo real para máximo rendimiento.
+Incluye:
+- Ciclo de vida de grabación (Grabar / Detener + Pausar / Reanudar)
+- Control directo de silencio del micrófono del PC (Mute / Unmute)
+- Indicador no bloqueante de transcripciones procesándose en segundo plano
+- Acceso rápido a Minuta, Glosario, Archivos y Configuración
 """
 
-import sys
-import os
-import time
-from typing import Dict, Any, Optional, List
-from PyQt6.QtCore import Qt, QPoint, pyqtSignal, QRect, QRectF, QSize, QTimer
+from enum import Enum
+from typing import Dict, Any, Optional
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal, QRectF, QTimer, QSize
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextBrowser,
-    QPushButton, QGraphicsDropShadowEffect, QFrame, QSlider,
-    QMenu, QSizeGrip, QSizePolicy, QApplication
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QPushButton, QGraphicsDropShadowEffect, QFrame,
+    QMenu, QInputDialog
 )
-from PyQt6.QtGui import QColor, QFont, QCursor, QAction, QIcon, QTextCursor, QPainter
+from PyQt6.QtGui import QColor, QCursor, QPainter, QShortcut, QKeySequence
 
 from theme_config import THEMES, get_theme_data, save_config
+from icons import make_stroke_icon
+from window_utils import DesktopFollowController, ensure_widget_on_screen, get_screen_for_point
+
+
+class RecordingState(str, Enum):
+    LOADING = "loading"
+    IDLE = "idle"
+    RECORDING = "recording"
+    PAUSED = "paused"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    REFINING = "refining"
+
 
 class AudioWavePulseWidget(QWidget):
     """Visualizador reactivo de ondas sonoras que pulsa en tiempo real según el volumen de voz."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(48, 22)
+        self.setFixedSize(44, 22)
         self.level = 0.0  # Rango 0.0 a 1.0
         self.decay_timer = QTimer(self)
         self.decay_timer.timeout.connect(self._decay)
         self.decay_timer.start(45)
 
     def set_level(self, lvl: float):
-        self.level = max(self.level, min(1.0, lvl))
+        if lvl <= 0.0:
+            self.level = 0.0
+        else:
+            self.level = max(self.level, min(1.0, lvl))
         self.update()
 
     def _decay(self):
@@ -45,10 +62,9 @@ class AudioWavePulseWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 5 barras reactivas armónicas
         num_bars = 5
-        bar_w = 4.0
-        gap = 4.0
+        bar_w = 3.6
+        gap = 3.6
         total_w = num_bars * bar_w + (num_bars - 1) * gap
         start_x = (self.width() - total_w) / 2.0
         mid_y = self.height() / 2.0
@@ -74,8 +90,9 @@ class AudioWavePulseWidget(QWidget):
             painter.drawRoundedRect(QRectF(x, y, bar_w, bar_h), 2, 2)
         painter.end()
 
+
 class DraggableHeader(QFrame):
-    """Barra superior que permite arrastrar la ventana flotante."""
+    """Barra superior que permite arrastrar la cápsula flotante."""
     def __init__(self, parent_window):
         super().__init__()
         self.window = parent_window
@@ -102,9 +119,157 @@ class DraggableHeader(QFrame):
         else:
             super().mouseReleaseEvent(event)
 
+
+class StopConfirmPopup(QWidget):
+    """Popover flotante sutil y no bloqueante junto al botón de grabación."""
+    confirmed = pyqtSignal()
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Popup |
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        self.box = QFrame(self)
+        self.box.setObjectName("confirm_popup_box")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(18)
+        shadow.setColor(QColor(0, 0, 0, 175))
+        shadow.setOffset(0, 4)
+        self.box.setGraphicsEffect(shadow)
+
+        layout = QVBoxLayout(self.box)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        self.lbl_title = QLabel("¿Detener la grabación?", self.box)
+        self.lbl_title.setObjectName("confirm_popup_title")
+        layout.addWidget(self.lbl_title)
+
+        self.lbl_desc = QLabel("Se guardará el audio y finalizará la transcripción.", self.box)
+        self.lbl_desc.setObjectName("confirm_popup_desc")
+        self.lbl_desc.setWordWrap(True)
+        layout.addWidget(self.lbl_desc)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(6)
+        btn_row.addStretch()
+
+        self.btn_no = QPushButton("Cancelar", self.box)
+        self.btn_no.setObjectName("btn_confirm_stop_no")
+        self.btn_no.setFixedHeight(24)
+        self.btn_no.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_no.clicked.connect(self._on_cancel)
+        btn_row.addWidget(self.btn_no)
+
+        self.btn_yes = QPushButton("Sí, detener", self.box)
+        self.btn_yes.setObjectName("btn_confirm_stop_yes")
+        self.btn_yes.setFixedHeight(24)
+        self.btn_yes.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_yes.clicked.connect(self._on_confirm)
+        btn_row.addWidget(self.btn_yes)
+
+        layout.addLayout(btn_row)
+        outer.addWidget(self.box)
+        self.setFixedWidth(285)
+
+    def apply_theme(self, theme_data: Dict[str, str]):
+        card_q = QColor(theme_data.get("card_bg", "#121214"))
+        popup_bg = card_q.lighter(145).name() if card_q.lightness() < 128 else "#ffffff"
+        border_col = "#ef4444" if card_q.lightness() < 128 else "#dc2626"
+        text_main = theme_data.get("text_main", "#f4f4f5")
+        text_muted = theme_data.get("text_muted", "#a1a1aa")
+        btn_bg = theme_data.get("btn_bg", "#18181b")
+        btn_hover = theme_data.get("btn_bg_hover", "#27272a")
+        btn_border = theme_data.get("btn_border", "#3f3f46")
+
+        self.box.setStyleSheet(f"""
+            QFrame#confirm_popup_box {{
+                background-color: {popup_bg};
+                border: 1px solid {border_col};
+                border-radius: 8px;
+            }}
+            QLabel#confirm_popup_title {{
+                color: {text_main};
+                font-size: 12px;
+                font-weight: 700;
+            }}
+            QLabel#confirm_popup_desc {{
+                color: {text_muted};
+                font-size: 11px;
+            }}
+            QPushButton#btn_confirm_stop_no {{
+                background-color: {btn_bg};
+                color: {text_main};
+                border: 1px solid {btn_border};
+                border-radius: 4px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton#btn_confirm_stop_no:hover {{
+                background-color: {btn_hover};
+            }}
+            QPushButton#btn_confirm_stop_yes {{
+                background-color: #dc2626;
+                color: #ffffff;
+                border: 1px solid #ef4444;
+                border-radius: 4px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 700;
+            }}
+            QPushButton#btn_confirm_stop_yes:hover {{
+                background-color: #ef4444;
+            }}
+        """)
+
+    def popup_near(self, anchor_widget: QWidget):
+        self.adjustSize()
+        top_left = anchor_widget.mapToGlobal(QPoint(0, 0))
+        pos = QPoint(top_left.x(), top_left.y() + anchor_widget.height() + 4)
+        screen = get_screen_for_point(top_left)
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if pos.y() + self.height() > avail.bottom():
+                pos.setY(top_left.y() - self.height() - 4)
+            if pos.x() + self.width() > avail.right():
+                pos.setX(avail.right() - self.width() - 6)
+            if pos.x() < avail.left():
+                pos.setX(avail.left() + 6)
+            if pos.y() < avail.top():
+                pos.setY(avail.top() + 6)
+        self.move(pos)
+        self.show()
+        self.raise_()
+
+    def _on_confirm(self):
+        self.hide()
+        self.confirmed.emit()
+
+    def _on_cancel(self):
+        self.hide()
+        self.cancelled.emit()
+
+
 class MeetingWindow(QWidget):
     # Señales para comunicación con el controlador principal
+    start_recording_requested = pyqtSignal()
+    stop_recording_requested = pyqtSignal()
     toggle_pause_requested = pyqtSignal()
+    mic_mute_toggled = pyqtSignal(bool)
+    refine_transcript_requested = pyqtSignal()
+    glossary_changed = pyqtSignal(str)
+    refine_model_changed = pyqtSignal(str)
+
     audio_mode_changed = pyqtSignal(str)   # "mixed", "loopback", "microphone"
     new_session_requested = pyqtSignal()
     finalize_meeting_requested = pyqtSignal()
@@ -116,6 +281,9 @@ class MeetingWindow(QWidget):
     model_changed = pyqtSignal(str)
     language_changed = pyqtSignal(str)
 
+    COMPACT_HEIGHT = 52
+    DEFAULT_WIDTH = 560
+
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
         self.config = config
@@ -124,196 +292,469 @@ class MeetingWindow(QWidget):
         self._is_dragging = False
         self._drag_start_offset = QPoint(0, 0)
         self.is_paused = False
+        self.is_mic_muted = bool(self.config.get("mic_muted", False))
+        self.recording_state: RecordingState = RecordingState.LOADING
+        self.has_recorded_audio: bool = False
+        self.background_jobs_count: int = 0
         self.audio_mode = self.config.get("audio_mode", "mixed")
-        self.font_size = self.config.get("font_size", 14)
-        self.show_text_view = self.config.get("show_text_view", False)
 
-        # Cronómetro de reunión en vivo
+        # Cronómetro de reunión en vivo (se activa solo al grabar)
         self.elapsed_seconds = 0
         self.timer_session = QTimer(self)
         self.timer_session.timeout.connect(self._on_tick_timer)
-        self.timer_session.start(1000)
 
         self._init_ui()
+        self._setup_shortcuts()
         self.apply_theme(self.config.get("theme", "dark_carbon"))
         self.set_window_opacity_percent(self.config.get("opacity", 94))
+        self._refresh_mic_mute_button()
 
-        # Posición y tamaño
+        # Posición y tamaño compacto fijo
         x = self.config.get("window_pos_x", 140)
-        y = self.config.get("window_pos_y", 680)
-        w = max(620, self.config.get("window_width", 720))
-        h = self.config.get("window_height", 230) if self.show_text_view else 52
-        self.setGeometry(x, y, w, h)
+        y = self.config.get("window_pos_y", 560)
+        w = max(500, min(720, int(self.config.get("window_width", self.DEFAULT_WIDTH))))
+        self.setMinimumSize(500, self.COMPACT_HEIGHT)
+        self.setMaximumSize(760, self.COMPACT_HEIGHT)
+        self.setGeometry(x, y, w, self.COMPACT_HEIGHT)
+        self.ensure_on_screen()
+
+        # Seguimiento multi-pantalla y multi-escritorio virtual
+        self.desktop_controller = DesktopFollowController(
+            self,
+            follow_virtual_desktops=True,
+            on_screen_changed_cb=self.ensure_on_screen,
+        )
+
+        # Estado inicial: cargando modelo IA
+        self.set_recording_state(RecordingState.LOADING)
 
     def _init_ui(self):
         self.setWindowTitle("Asistente de Reunión Local")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(4, 4, 4, 4)
 
-        # Contenedor estilo tarjeta flotante
+        # Contenedor estilo cápsula compacta
         self.card = QFrame(self)
         self.card.setObjectName("card")
         self.card_layout = QVBoxLayout(self.card)
         self.card_layout.setContentsMargins(10, 6, 10, 6)
-        self.card_layout.setSpacing(4)
+        self.card_layout.setSpacing(0)
 
-        # Sombra suave exterior
         self.shadow = QGraphicsDropShadowEffect(self)
-        self.shadow.setBlurRadius(20)
+        self.shadow.setBlurRadius(18)
         self.shadow.setColor(QColor(0, 0, 0, 170))
         self.shadow.setOffset(0, 4)
         self.card.setGraphicsEffect(self.shadow)
 
-        # --- HEADER ARRASTRABLE (HUD ZEN CAPSULE) ---
+        # --- HEADER ARRASTRABLE (CÁPSULA COMPACTA ÚNICA) ---
         self.header = DraggableHeader(self)
         self.header.setObjectName("header")
         header_layout = QHBoxLayout(self.header)
         header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(8)
+        header_layout.setSpacing(6)
 
-        # 1. Tirador
+        # 1. Tirador de arrastre
         self.drag_icon = QLabel("⠿", self.header)
-        self.drag_icon.setToolTip("Arrastra desde aquí para mover la cápsula por la pantalla")
+        self.drag_icon.setToolTip("Arrastra desde aquí para mover la cápsula")
         self.drag_icon.setStyleSheet("font-size: 13px; font-weight: bold; color: #71717a;")
         header_layout.addWidget(self.drag_icon)
 
-        # 2. Indicador luminoso REC (Grabación + Transcripción en vivo)
-        self.status_dot = QLabel("● REC", self.header)
-        self.status_dot.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 800; letter-spacing: 0.5px;")
-        self.status_dot.setToolTip("Estado: Grabando audio WAV y transcribiendo en vivo")
+        # 2. Indicador luminoso de estado
+        self.status_dot = QLabel("◌ CARGANDO", self.header)
+        self.status_dot.setStyleSheet("color: #a1a1aa; font-size: 11px; font-weight: 800; letter-spacing: 0.4px;")
+        self.status_dot.setToolTip("Estado actual del asistente")
         header_layout.addWidget(self.status_dot)
 
         # 3. Cronómetro de la reunión
         self.lbl_timer = QLabel("⏱️ 00:00", self.header)
         self.lbl_timer.setStyleSheet("color: #e4e4e7; font-size: 11px; font-weight: 700; font-family: monospace;")
-        self.lbl_timer.setToolTip("Tiempo de reunión grabado en el audio sincronizado")
+        self.lbl_timer.setToolTip("Tiempo grabado en el audio de la sesión actual")
         header_layout.addWidget(self.lbl_timer)
 
         # 4. Visualizador Reactivo de Onda de Audio
         self.audio_wave = AudioWavePulseWidget(self.header)
-        self.audio_wave.setToolTip("Onda de audio reactiva: se mueve al ritmo de la voz")
+        self.audio_wave.setToolTip("Nivel de audio en vivo")
         header_layout.addWidget(self.audio_wave)
 
-        # 5. Badge del último interlocutor activo
-        self.lbl_speaker_badge = QLabel("🎙️ Escuchando", self.header)
+        # 5. Badge compacto de estado
+        self.lbl_speaker_badge = QLabel("⏳ Cargando IA...", self.header)
         self.lbl_speaker_badge.setStyleSheet("""
-            background-color: rgba(56, 189, 248, 0.15);
+            background-color: rgba(56, 189, 248, 0.14);
             color: #38bdf8;
-            font-size: 11px;
+            font-size: 10px;
             font-weight: 600;
-            padding: 2px 7px;
+            padding: 2px 6px;
             border-radius: 4px;
         """)
+        self.lbl_speaker_badge.setMaximumWidth(145)
         header_layout.addWidget(self.lbl_speaker_badge)
+
+        # 6. Pill no bloqueante de trabajos en segundo plano (oculto cuando es 0)
+        self.lbl_bg_jobs = QLabel("", self.header)
+        self.lbl_bg_jobs.setStyleSheet("""
+            background-color: rgba(245, 158, 11, 0.18);
+            color: #fbbf24;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 4px;
+        """)
+        self.lbl_bg_jobs.hide()
+        header_layout.addWidget(self.lbl_bg_jobs)
 
         header_layout.addStretch()
 
-        # 6. Botón de alternancia de vista de transcripción (HUD Zen vs Texto)
-        self.btn_toggle_text = QPushButton("📜 Texto ▴" if self.show_text_view else "📜 Texto ▾", self.header)
-        self.btn_toggle_text.setToolTip("Alternar entre Cápsula Zen discreta y Visor de Transcripción completa")
-        self.btn_toggle_text.setFixedHeight(22)
-        self.btn_toggle_text.setStyleSheet("padding: 2px 7px; font-size: 10px; font-weight: 600;")
-        self.btn_toggle_text.clicked.connect(self._toggle_text_view)
-        header_layout.addWidget(self.btn_toggle_text)
+        # 7. Botón de Silenciar / Activar Micrófono del PC
+        self.btn_mic_mute = QPushButton("", self.header)
+        self.btn_mic_mute.setObjectName("btn_mic_mute")
+        self.btn_mic_mute.setFixedSize(28, 22)
+        self.btn_mic_mute.setIconSize(QSize(14, 14))
+        self.btn_mic_mute.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mic_mute.clicked.connect(self._on_mic_mute_clicked)
+        header_layout.addWidget(self.btn_mic_mute)
 
-        # 7. Botón Play / Pausa
-        self.btn_pause = QPushButton("⏸", self.header)
-        self.btn_pause.setToolTip("Pausar / Reanudar grabación")
+        # 8. Botón dual Grabar / Detener
+        self.btn_rec_stop = QPushButton("Cargando", self.header)
+        self.btn_rec_stop.setObjectName("btn_rec_stop")
+        self.btn_rec_stop.setFixedHeight(22)
+        self.btn_rec_stop.setIconSize(QSize(13, 13))
+        self.btn_rec_stop.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_rec_stop.clicked.connect(self._on_rec_stop_clicked)
+        header_layout.addWidget(self.btn_rec_stop)
+
+        # 9. Botón Play / Pausa
+        self.btn_pause = QPushButton("", self.header)
+        self.btn_pause.setToolTip("Pausar / Reanudar grabación (Ctrl+P)")
         self.btn_pause.setFixedSize(24, 22)
+        self.btn_pause.setIconSize(QSize(13, 13))
+        self.btn_pause.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_pause.clicked.connect(self._on_pause_clicked)
         header_layout.addWidget(self.btn_pause)
 
-        # 8. BOTÓN DESTACADO: GENERAR MINUTA Y COMPROMISOS
-        self.btn_minuta = QPushButton("✨ Minuta", self.header)
-        self.btn_minuta.setToolTip("Finalizar reunión y generar minuta ejecutiva con compromisos")
+        # 10. Botón Generar Minuta
+        self.btn_minuta = QPushButton("Minuta", self.header)
+        self.btn_minuta.setToolTip("Generar minuta ejecutiva con compromisos (Ctrl+M)")
         self.btn_minuta.setFixedHeight(22)
+        self.btn_minuta.setIconSize(QSize(13, 13))
+        self.btn_minuta.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_minuta.setObjectName("btn_minuta")
         self.btn_minuta.setStyleSheet("""
-            background-color: #0284c7;
-            color: #ffffff;
-            font-size: 11px;
-            font-weight: 700;
-            padding: 2px 8px;
-            border-radius: 4px;
-            border: none;
+            QPushButton {
+                background-color: #0284c7;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 8px;
+                border-radius: 4px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #0369a1;
+            }
+            QPushButton:disabled {
+                background-color: #27272a;
+                color: #71717a;
+            }
         """)
         self.btn_minuta.clicked.connect(self._on_minuta_clicked)
         header_layout.addWidget(self.btn_minuta)
 
-        # 9. Menú Más Opciones (Archivos, Temas, Audio)
-        self.btn_more = QPushButton("···", self.header)
-        self.btn_more.setToolTip("Más opciones (Archivos .md, audio .wav, modo de audio, temas)")
+        # 11. Menú Más Opciones (4 cuadritos minimalistas)
+        self.btn_more = QPushButton("", self.header)
+        self.btn_more.setToolTip("Más opciones (Archivos .md/.wav, Glosario, Audio, Modelo IA, Temas)")
         self.btn_more.setFixedSize(24, 22)
+        self.btn_more.setIconSize(QSize(14, 14))
+        self.btn_more.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_more.clicked.connect(self._show_more_menu)
         header_layout.addWidget(self.btn_more)
 
-        # 10. Botón Ocultar / Minimizar
-        self.btn_close = QPushButton("✕", self.header)
-        self.btn_close.setToolTip("Minimizar a la bandeja del sistema")
+        # 12. Botón Minimizar a bandeja
+        self.btn_close = QPushButton("", self.header)
+        self.btn_close.setToolTip("Ocultar a la bandeja del sistema")
         self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setIconSize(QSize(13, 13))
+        self.btn_close.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_close.clicked.connect(self.hide)
         header_layout.addWidget(self.btn_close)
 
         self.card_layout.addWidget(self.header)
-
-        # --- ÁREA DE TRANSCRIPCIÓN EN VIVO (Desplegable) ---
-        self.transcript_browser = QTextBrowser(self.card)
-        self.transcript_browser.setObjectName("transcript_browser")
-        self.transcript_browser.setOpenExternalLinks(False)
-        self.transcript_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.transcript_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.transcript_browser.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.card_layout.addWidget(self.transcript_browser)
-
-        # Grip de redimensionado inferior
-        self.footer = QWidget(self.card)
-        footer_layout = QHBoxLayout(self.footer)
-        footer_layout.setContentsMargins(0, 0, 0, 0)
-        footer_layout.addStretch()
-        self.size_grip = QSizeGrip(self.footer)
-        self.size_grip.setFixedSize(14, 14)
-        footer_layout.addWidget(self.size_grip)
-        self.card_layout.addWidget(self.footer)
-
         main_layout.addWidget(self.card)
 
-        # Aplicar estado inicial de visibilidad del área de texto
-        self._apply_text_view_visibility()
+        self.stop_confirm_popup = StopConfirmPopup(self)
+        self.stop_confirm_popup.confirmed.connect(self._confirm_stop_recording)
 
-        # Mensaje inicial
-        self._append_system_message("🎙️ Asistente de Reunión Local Activo. Grabando audio maestro sincronizado (.wav + .md + .json)...")
+    def _setup_shortcuts(self):
+        self.sc_rec = QShortcut(QKeySequence("Ctrl+R"), self)
+        self.sc_rec.activated.connect(self._on_rec_stop_clicked)
 
-    def _apply_text_view_visibility(self):
-        """Muestra u oculta el área de texto según el modo seleccionado."""
-        if self.show_text_view:
-            self.transcript_browser.show()
-            self.footer.show()
-            self.btn_toggle_text.setText("📜 Texto ▴")
-            expanded_h = self.config.get("expanded_height", 230)
-            self.setFixedHeight(max(180, expanded_h))
-            self.setMaximumHeight(16777215)
+        self.sc_pause = QShortcut(QKeySequence("Ctrl+P"), self)
+        self.sc_pause.activated.connect(self._on_pause_clicked)
+
+        self.sc_mic_mute = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        self.sc_mic_mute.activated.connect(self._on_mic_mute_clicked)
+
+        self.sc_minuta = QShortcut(QKeySequence("Ctrl+M"), self)
+        self.sc_minuta.activated.connect(self._on_minuta_clicked)
+
+    def _refresh_mic_mute_button(self):
+        fg = self.theme_data.get("text_main", "#f4f4f5")
+        if self.is_mic_muted:
+            self.btn_mic_mute.setIcon(make_stroke_icon("mic_off", "#fca5a5", 14, stroke_width=1.7))
+            self.btn_mic_mute.setToolTip("Micrófono del PC SILENCIADO — clic para reactivar (Ctrl+Shift+M)")
+            self.btn_mic_mute.setStyleSheet("""
+                QPushButton {
+                    background-color: rgba(220, 38, 38, 0.25);
+                    color: #fca5a5;
+                    border: 1px solid #dc2626;
+                    border-radius: 5px;
+                }
+                QPushButton:hover {
+                    background-color: rgba(220, 38, 38, 0.40);
+                }
+            """)
         else:
-            self.transcript_browser.hide()
-            self.footer.hide()
-            self.btn_toggle_text.setText("📜 Texto ▾")
-            self.setFixedHeight(52)
+            self.btn_mic_mute.setIcon(make_stroke_icon("mic", fg, 14))
+            self.btn_mic_mute.setToolTip("Micrófono del PC activo — clic para silenciar (Ctrl+Shift+M)")
+            self.btn_mic_mute.setStyleSheet("")
 
-    def _toggle_text_view(self):
-        self.show_text_view = not self.show_text_view
-        self.config["show_text_view"] = self.show_text_view
-        if self.show_text_view:
-            self.config["expanded_height"] = max(200, self.config.get("expanded_height", 230))
+    def _refresh_static_icons(self):
+        fg = self.theme_data.get("text_main", "#f4f4f5")
+        self.btn_pause.setIcon(make_stroke_icon("play" if self.recording_state == RecordingState.PAUSED else "pause", fg, 13))
+        self.btn_minuta.setIcon(make_stroke_icon("sparkles", "#ffffff", 13))
+        self.btn_more.setIcon(make_stroke_icon("grid", fg, 14))
+        self.btn_close.setIcon(make_stroke_icon("close", fg, 13))
+
+    def set_mic_muted(self, muted: bool, emit_signal: bool = False):
+        self.is_mic_muted = bool(muted)
+        self.config["mic_muted"] = self.is_mic_muted
         save_config(self.config)
-        self._apply_text_view_visibility()
+        self._refresh_mic_mute_button()
+        self._refresh_static_icons()
+        self.stop_confirm_popup.apply_theme(t)
+
+    def ensure_on_screen(self):
+        """Garantiza que la cápsula quede visible dentro de las pantallas conectadas."""
+        if ensure_widget_on_screen(self, prefer_cursor_screen=False, bottom_docked=True):
+            self.config["window_pos_x"] = self.pos().x()
+            self.config["window_pos_y"] = self.pos().y()
+            save_config(self.config)
+        if emit_signal:
+            self.mic_mute_toggled.emit(self.is_mic_muted)
+
+    def _on_mic_mute_clicked(self):
+        self.set_mic_muted(not self.is_mic_muted, emit_signal=True)
+
+    def set_background_jobs_count(self, count: int):
+        """Muestra cuántas sesiones anteriores están terminando de transcribirse en segundo plano."""
+        self.background_jobs_count = max(0, int(count))
+        if self.background_jobs_count > 0:
+            self.lbl_bg_jobs.setText(f"⏳ {self.background_jobs_count}")
+            self.lbl_bg_jobs.setToolTip(
+                f"{self.background_jobs_count} transcripción(es) finalizando en segundo plano.\n"
+                "Puedes iniciar una nueva grabación sin esperar."
+            )
+            self.lbl_bg_jobs.show()
+        else:
+            self.lbl_bg_jobs.hide()
+
+    def set_has_recorded_audio(self, has_audio: bool):
+        """Indica si existe un archivo .wav grabado disponible para refinamiento o minuta."""
+        self.has_recorded_audio = bool(has_audio)
+        if self.recording_state in (RecordingState.IDLE, RecordingState.STOPPED):
+            self.btn_minuta.setEnabled(self.has_recorded_audio)
+
+    def set_recording_state(self, state: str, status_text: Optional[str] = None):
+        """Actualiza de manera coherente toda la barra HUD según el estado de grabación."""
+        try:
+            st = state if isinstance(state, RecordingState) else RecordingState(str(state).lower())
+        except ValueError:
+            st = RecordingState.IDLE
+
+        self.recording_state = st
+
+        rec_btn_idle_style = """
+            QPushButton {
+                background-color: #10b981;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 9px;
+                border-radius: 4px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #059669;
+            }
+        """
+        rec_btn_stop_style = """
+            QPushButton {
+                background-color: #dc2626;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 9px;
+                border-radius: 4px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #b91c1c;
+            }
+        """
+        rec_btn_disabled_style = """
+            QPushButton {
+                background-color: #27272a;
+                color: #a1a1aa;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 9px;
+                border-radius: 4px;
+                border: 1px solid #3f3f46;
+            }
+        """
+
+        rec_btn_stopping_style = """
+            QPushButton {
+                background-color: #f59e0b;
+                color: #111827;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 9px;
+                border-radius: 4px;
+                border: 1px solid #fbbf24;
+            }
+        """
+        fg = self.theme_data.get("text_main", "#f4f4f5")
+
+        if st == RecordingState.LOADING:
+            self.is_paused = True
+            self.status_dot.setText("◌ CARGANDO")
+            self.status_dot.setStyleSheet("color: #a1a1aa; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Cargando")
+            self.btn_rec_stop.setIcon(make_stroke_icon("hourglass", "#a1a1aa", 13))
+            self.btn_rec_stop.setEnabled(False)
+            self.btn_rec_stop.setToolTip("Cargando modelo Whisper en memoria...")
+            self.btn_rec_stop.setStyleSheet(rec_btn_disabled_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(False)
+            self.btn_minuta.setEnabled(False)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "Cargando IA...")
+
+        elif st == RecordingState.IDLE:
+            self.is_paused = True
+            self.status_dot.setText("● LISTO")
+            self.status_dot.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Grabar")
+            self.btn_rec_stop.setIcon(make_stroke_icon("record_circle", "#ffffff", 13, stroke_width=1.7))
+            self.btn_rec_stop.setEnabled(True)
+            self.btn_rec_stop.setToolTip("Iniciar grabación de reunión (Ctrl+R)")
+            self.btn_rec_stop.setStyleSheet(rec_btn_idle_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(False)
+            self.btn_minuta.setEnabled(self.has_recorded_audio)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "Listo para grabar")
+
+        elif st == RecordingState.RECORDING:
+            self.is_paused = False
+            self.status_dot.setText("● REC")
+            self.status_dot.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 800; letter-spacing: 0.5px;")
+            self.btn_rec_stop.setText("Detener")
+            self.btn_rec_stop.setIcon(make_stroke_icon("stop_square", "#ffffff", 13, stroke_width=1.7))
+            self.btn_rec_stop.setEnabled(True)
+            self.btn_rec_stop.setToolTip("Detener grabación y finalizar transcripción en 2º plano (Ctrl+R)")
+            self.btn_rec_stop.setStyleSheet(rec_btn_stop_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(True)
+            self.btn_minuta.setEnabled(True)
+            if not self.timer_session.isActive():
+                self.timer_session.start(1000)
+            self.lbl_speaker_badge.setText(status_text or "Grabando")
+
+        elif st == RecordingState.PAUSED:
+            self.is_paused = True
+            self.status_dot.setText("PAUSA")
+            self.status_dot.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Detener")
+            self.btn_rec_stop.setIcon(make_stroke_icon("stop_square", "#ffffff", 13, stroke_width=1.7))
+            self.btn_rec_stop.setEnabled(True)
+            self.btn_rec_stop.setToolTip("Detener grabación (Ctrl+R)")
+            self.btn_rec_stop.setStyleSheet(rec_btn_stop_style)
+            self.btn_pause.setIcon(make_stroke_icon("play", fg, 13))
+            self.btn_pause.setEnabled(True)
+            self.btn_minuta.setEnabled(True)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "En pausa")
+
+        elif st == RecordingState.STOPPING:
+            self.is_paused = True
+            self.status_dot.setText("CERRANDO")
+            self.status_dot.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Deteniendo...")
+            self.btn_rec_stop.setIcon(make_stroke_icon("hourglass", "#111827", 13, stroke_width=1.7))
+            self.btn_rec_stop.setEnabled(False)
+            self.btn_rec_stop.setToolTip("Cerrando archivo de audio y guardando...")
+            self.btn_rec_stop.setStyleSheet(rec_btn_stopping_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(False)
+            self.btn_minuta.setEnabled(False)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "Guardando...")
+
+        elif st == RecordingState.STOPPED:
+            self.is_paused = True
+            self.status_dot.setText("● LISTO")
+            self.status_dot.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Grabar")
+            self.btn_rec_stop.setIcon(make_stroke_icon("record_circle", "#ffffff", 13, stroke_width=1.7))
+            self.btn_rec_stop.setEnabled(True)
+            self.btn_rec_stop.setToolTip("Iniciar nueva grabación de reunión (Ctrl+R)")
+            self.btn_rec_stop.setStyleSheet(rec_btn_idle_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(False)
+            self.btn_minuta.setEnabled(self.has_recorded_audio)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "✓ Audio guardado")
+
+        elif st == RecordingState.REFINING:
+            self.is_paused = True
+            self.status_dot.setText("REFINANDO")
+            self.status_dot.setStyleSheet("color: #a855f7; font-size: 11px; font-weight: 800;")
+            self.btn_rec_stop.setText("Refinando...")
+            self.btn_rec_stop.setIcon(make_stroke_icon("hourglass", "#a1a1aa", 13))
+            self.btn_rec_stop.setEnabled(False)
+            self.btn_rec_stop.setToolTip("Refinando transcripción con modelo de alta precisión...")
+            self.btn_rec_stop.setStyleSheet(rec_btn_disabled_style)
+            self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
+            self.btn_pause.setEnabled(False)
+            self.btn_minuta.setEnabled(False)
+            self.timer_session.stop()
+            self.audio_wave.set_level(0.0)
+            self.lbl_speaker_badge.setText(status_text or "Refinando...")
+
+    def show_status_message(self, message: str):
+        """Muestra una notificación breve en el badge de estado de la cápsula."""
+        if not message:
+            return
+        clean = message.strip()
+        short = clean if len(clean) <= 22 else (clean[:19] + "...")
+        self.lbl_speaker_badge.setText(short)
+        self.lbl_speaker_badge.setToolTip(clean)
 
     def _on_tick_timer(self):
-        if not self.is_paused:
+        if self.recording_state == RecordingState.RECORDING and not self.is_paused:
             self.elapsed_seconds += 1
             m = self.elapsed_seconds // 60
             s = self.elapsed_seconds % 60
@@ -328,40 +769,85 @@ class MeetingWindow(QWidget):
         self.elapsed_seconds = 0
         self.lbl_timer.setText("⏱️ 00:00")
 
+    def _on_rec_stop_clicked(self):
+        if not self.btn_rec_stop.isEnabled():
+            return
+        if self.recording_state in (RecordingState.IDLE, RecordingState.STOPPED):
+            self.stop_confirm_popup.hide()
+            self.start_recording_requested.emit()
+        elif self.recording_state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            if self.stop_confirm_popup.isVisible():
+                self.stop_confirm_popup.hide()
+            else:
+                self.stop_confirm_popup.popup_near(self.btn_rec_stop)
+
+    def _confirm_stop_recording(self):
+        if self.recording_state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            return
+        self.set_recording_state(RecordingState.STOPPING, "Guardando...")
+        QTimer.singleShot(30, self.stop_recording_requested.emit)
+
     def _on_pause_clicked(self):
-        self.is_paused = not self.is_paused
-        self.btn_pause.setText("▶" if self.is_paused else "⏸")
-        if self.is_paused:
-            self.status_dot.setText("⏸ PAUSA")
-            self.status_dot.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 800;")
+        if not self.btn_pause.isEnabled():
+            return
+        if self.recording_state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            return
+        if self.recording_state == RecordingState.RECORDING:
+            self.set_recording_state(RecordingState.PAUSED)
         else:
-            self.status_dot.setText("● REC")
-            self.status_dot.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 800;")
+            self.set_recording_state(RecordingState.RECORDING)
         self.toggle_pause_requested.emit()
 
     def _on_new_session_clicked(self):
-        self.transcript_browser.clear()
         self.reset_timer()
-        self._append_system_message("✨ Nueva sesión iniciada. Archivos .wav, .md y .json preparados.")
         self.new_session_requested.emit()
 
     def _on_minuta_clicked(self):
+        if not self.btn_minuta.isEnabled():
+            return
         self.finalize_meeting_requested.emit()
+
+    def _open_glossary_dialog(self):
+        current = self.config.get("custom_glossary", "")
+        prompt = (
+            "Ingresa términos técnicos, acrónimos o nombres propios separados por coma\n"
+            "(ej. acelerómetro, PCB, LiPo, PMIC, firmware, kilohertz, nombres del equipo...):"
+        )
+        text, ok = QInputDialog.getMultiLineText(
+            self,
+            "Glosario Técnico Personalizado",
+            prompt,
+            current
+        )
+        if ok:
+            cleaned = text.strip()
+            self.config["custom_glossary"] = cleaned
+            save_config(self.config)
+            self.glossary_changed.emit(cleaned)
+            count = len([w for w in cleaned.replace("\n", ",").split(",") if w.strip()])
+            self.show_status_message(f"📖 Glosario ({count})")
+
+    def _set_refine_model_size(self, model_key: str):
+        self.config["refine_model_size"] = model_key
+        save_config(self.config)
+        self.refine_model_changed.emit(model_key)
+        self.show_status_message(f"🔬 Refinado: {model_key}")
 
     def _show_more_menu(self):
         menu = QMenu(self)
 
-        # 1. Nueva Sesión
-        act_new = menu.addAction("➕ Iniciar Nueva Sesión Limpia")
-        act_new.triggered.connect(self._on_new_session_clicked)
+        # 1. Control rápido de micrófono
+        mic_label = "🎙️ Reactivar Micrófono del PC" if self.is_mic_muted else "🔇 Silenciar Micrófono del PC"
+        act_mic = menu.addAction(mic_label)
+        act_mic.triggered.connect(self._on_mic_mute_clicked)
 
         menu.addSeparator()
 
         # 2. Archivos sincronizados
-        act_open_md = menu.addAction("📄 Abrir Minuta y Transcripción (.md)")
+        act_open_md = menu.addAction("📄 Abrir Última Transcripción (.md)")
         act_open_md.triggered.connect(self.open_file_requested.emit)
 
-        act_open_wav = menu.addAction("🎵 Reproducir Audio Grabado (.wav)")
+        act_open_wav = menu.addAction("🎵 Reproducir Último Audio (.wav)")
         act_open_wav.triggered.connect(self.open_audio_requested.emit)
 
         act_open_folder = menu.addAction("📂 Abrir Carpeta de Reuniones")
@@ -369,39 +855,76 @@ class MeetingWindow(QWidget):
 
         menu.addSeparator()
 
-        # 3. Modo de Audio
+        # 3. Refinamiento Post-Reunión y Glosario
+        act_refine = menu.addAction("🎯 Refinar Última Grabación (Alta Precisión + IA)")
+        can_refine = self.has_recorded_audio and self.recording_state in (
+            RecordingState.STOPPED, RecordingState.IDLE
+        )
+        act_refine.setEnabled(can_refine)
+        act_refine.triggered.connect(self.refine_transcript_requested.emit)
+
+        act_glossary = menu.addAction("📖 Glosario Técnico (Términos / Nombres)...")
+        act_glossary.triggered.connect(self._open_glossary_dialog)
+
+        refine_menu = menu.addMenu("🔬 Modelo de Refinamiento")
+        curr_ref_model = self.config.get("refine_model_size", "small")
+        refine_options = [
+            ("small", "🎯 Small (Rápido y Preciso - Recomendado)"),
+            ("medium", "🧠 Medium (Alta Precisión)"),
+            ("large-v3-turbo", "🚀 Large-v3-Turbo (Máxima Precisión)")
+        ]
+        for mk, mlabel in refine_options:
+            prefix = "✓ " if mk == curr_ref_model else "   "
+            act_rm = refine_menu.addAction(f"{prefix}{mlabel}")
+            act_rm.triggered.connect(lambda checked, m=mk: self._set_refine_model_size(m))
+
+        menu.addSeparator()
+
+        # 4. Modo de Audio
         audio_menu = menu.addMenu("🎙️ Fuente de Audio")
-        a_mixed = audio_menu.addAction("🎙️+🔊 Dual (PC + Micrófono) [Recomendado]")
-        a_mixed.triggered.connect(lambda: self._set_audio_mode("mixed"))
-        a_loopback = audio_menu.addAction("🔊 Solo Audio del PC (WASAPI)")
-        a_loopback.triggered.connect(lambda: self._set_audio_mode("loopback"))
-        a_mic = audio_menu.addAction("🎙️ Solo Micrófono Físico")
-        a_mic.triggered.connect(lambda: self._set_audio_mode("microphone"))
+        curr_audio = self.config.get("audio_mode", "mixed")
+        audio_options = [
+            ("mixed", "🎙️+🔊 Dual (PC + Micrófono) [Recomendado]"),
+            ("loopback", "🔊 Solo Audio del PC (WASAPI)"),
+            ("microphone", "🎙️ Solo Micrófono Físico")
+        ]
+        for ak, alabel in audio_options:
+            prefix = "✓ " if ak == curr_audio else "   "
+            act_a = audio_menu.addAction(f"{prefix}{alabel}")
+            act_a.triggered.connect(lambda checked, mode=ak: self._set_audio_mode(mode))
 
-        # 4. Latencia
-        lat_menu = menu.addMenu("⚡ Latencia de Transcripción")
-        act_uf = lat_menu.addAction("⚡ Ultra-Rápido (~1s)")
-        act_uf.triggered.connect(lambda: self._set_latency("ultra_fast"))
-        act_bal = lat_menu.addAction("⚖️ Equilibrado (~2s)")
-        act_bal.triggered.connect(lambda: self._set_latency("balanced"))
-        act_ext = lat_menu.addAction("📖 Frases Largas (~3.5s)")
-        act_ext.triggered.connect(lambda: self._set_latency("extended"))
+        # 5. Modo de Procesamiento en Paralelo
+        lat_menu = menu.addMenu("🎯 Modo de Transcripción")
+        curr_lat = self.config.get("latency_mode", "high_accuracy")
+        lat_options = [
+            ("high_accuracy", "🎯 Alta Precisión en Paralelo (Recomendado)"),
+            ("extended", "📖 Bloques Medios (~4-10s)"),
+            ("balanced", "⚖️ Equilibrado (~2.5-8s)")
+        ]
+        for lk, llabel in lat_options:
+            prefix = "✓ " if lk == curr_lat else "   "
+            act_l = lat_menu.addAction(f"{prefix}{llabel}")
+            act_l.triggered.connect(lambda checked, mode=lk: self._set_latency(mode))
 
-        # 5. Idioma
+        # 6. Idioma
         lang_menu = menu.addMenu("🌐 Idioma de Voz")
-        act_es = lang_menu.addAction("🇪🇸 Español (Optimizado)")
-        act_es.triggered.connect(lambda: self._set_language("es"))
-        act_auto = lang_menu.addAction("🌐 Detección Automática (ES/EN)")
-        act_auto.triggered.connect(lambda: self._set_language("auto"))
-        act_en = lang_menu.addAction("🇺🇸 Inglés")
-        act_en.triggered.connect(lambda: self._set_language("en"))
+        curr_lang = self.config.get("language", "es")
+        lang_options = [
+            ("es", "🇪🇸 Español (Optimizado)"),
+            ("auto", "🌐 Detección Automática (ES/EN)"),
+            ("en", "🇺🇸 Inglés")
+        ]
+        for lgk, lglabel in lang_options:
+            prefix = "✓ " if lgk == curr_lang else "   "
+            act_lg = lang_menu.addAction(f"{prefix}{lglabel}")
+            act_lg.triggered.connect(lambda checked, code=lgk: self._set_language(code))
 
-        # 5b. Modelo Whisper IA
+        # 7. Modelo Whisper IA
         model_menu = menu.addMenu("🧠 Modelo de Voz IA (Whisper)")
-        curr_model = self.config.get("model_size", "base")
+        curr_model = self.config.get("model_size", "small")
         model_options = [
-            ("base", "⚖️ Base (Equilibrado Rápido - Recomendado)"),
-            ("small", "🎯 Small (Alta Precisión - CPU Potente)"),
+            ("small", "🎯 Small (Alta Precisión en Paralelo - Recomendado)"),
+            ("base", "⚖️ Base (Más Rápido / Menor Precisión)"),
             ("tiny", "⚡ Tiny (Ultra-Ligero)")
         ]
         for m_key, m_label in model_options:
@@ -411,13 +934,14 @@ class MeetingWindow(QWidget):
 
         menu.addSeparator()
 
-        # 6. Temas
+        # 8. Temas y Opacidad
         theme_menu = menu.addMenu("🎨 Cambiar Tema Visual")
+        curr_theme = self.config.get("theme", "dark_carbon")
         for k, v in THEMES.items():
-            act = theme_menu.addAction(v["name"])
+            prefix = "✓ " if k == curr_theme else "   "
+            act = theme_menu.addAction(f"{prefix}{v['name']}")
             act.triggered.connect(lambda checked, key=k: self._set_theme(key))
 
-        # 7. Opacidad
         opac_menu = menu.addMenu("👁️ Opacidad de Ventana")
         for op in [100, 94, 88, 75]:
             act_op = opac_menu.addAction(f"{op}%")
@@ -470,14 +994,6 @@ class MeetingWindow(QWidget):
                 border: 1px solid {t.get('border', '#27272a')};
                 border-radius: 10px;
             }}
-            QTextBrowser#transcript_browser {{
-                background-color: transparent;
-                border: none;
-                color: {t.get('text_main', '#f4f4f5')};
-                font-family: 'Segoe UI', system-ui, sans-serif;
-                font-size: {self.font_size}px;
-                line-height: 1.45;
-            }}
             QPushButton {{
                 background-color: {t.get('btn_bg', '#18181b')};
                 color: {t.get('text_main', '#f4f4f5')};
@@ -488,6 +1004,10 @@ class MeetingWindow(QWidget):
             }}
             QPushButton:hover {{
                 background-color: {t.get('btn_bg_hover', '#27272a')};
+            }}
+            QPushButton:disabled {{
+                color: #71717a;
+                border-color: #27272a;
             }}
             QMenu {{
                 background-color: {t.get('card_bg', '#121214')};
@@ -503,56 +1023,24 @@ class MeetingWindow(QWidget):
             QMenu::item:selected {{
                 background-color: {t.get('btn_bg_hover', '#27272a')};
             }}
+            QMenu::item:disabled {{
+                color: #52525b;
+            }}
         """)
+        self._refresh_mic_mute_button()
+        self._refresh_static_icons()
+        self.stop_confirm_popup.apply_theme(t)
 
-    def _append_system_message(self, msg: str):
-        t = self.theme_data
-        muted = t.get("text_muted", "#a1a1aa")
-        html = f"<div style='color: {muted}; font-size: 11px; margin-bottom: 6px;'><i>{msg}</i></div>"
-        self.transcript_browser.append(html)
-        self.transcript_browser.moveCursor(QTextCursor.MoveOperation.End)
-
-    def append_transcript_entry(
-        self,
-        timestamp_str: str,
-        speaker: str,
-        text: str,
-        source_type: str = "pc",
-        start_sec: float = 0.0,
-        end_sec: float = 0.0
-    ):
-        """Muestra una intervención en vivo con color de hablante y marca de tiempo."""
-        t = self.theme_data
-        is_self = ("Tú" in speaker or source_type == "mic")
-        speaker_color = t.get("speaker_self", "#10b981") if is_self else t.get("speaker_other", "#60a5fa")
-        text_color = t.get("text_main", "#f4f4f5")
-        muted_color = t.get("text_muted", "#a1a1aa")
-
-        # Actualizar el badge en la cápsula HUD Zen
-        icon = "🎙️" if is_self else "🔊"
-        self.lbl_speaker_badge.setText(f"{icon} {speaker}")
-        self.lbl_speaker_badge.setToolTip(f"Última frase: \"{text}\"")
-
-        # Rango de tiempo relativo si está disponible
-        time_display = timestamp_str
-        if end_sec > 0:
-            s_fmt = f"{int(start_sec)//60:02d}:{int(start_sec)%60:02d}"
-            e_fmt = f"{int(end_sec)//60:02d}:{int(end_sec)%60:02d}"
-            time_display = f"[{s_fmt} ➔ {e_fmt}] ({timestamp_str})"
-
-        html = (
-            f"<div style='margin-bottom: 8px; line-height: 1.4;'>"
-            f"  <span style='color: {muted_color}; font-size: {max(9, self.font_size - 4)}px;'>{time_display}</span> "
-            f"  <b style='color: {speaker_color}; font-size: {max(11, self.font_size - 1)}px;'>[{speaker}]</b>: "
-            f"  <span style='color: {text_color}; font-size: {self.font_size}px;'>{text}</span>"
-            f"</div>"
-        )
-        self.transcript_browser.append(html)
-        self.transcript_browser.moveCursor(QTextCursor.MoveOperation.End)
+    def ensure_on_screen(self):
+        """Garantiza que la cápsula quede visible dentro de las pantallas conectadas."""
+        if ensure_widget_on_screen(self, prefer_cursor_screen=False, bottom_docked=True):
+            self.config["window_pos_x"] = self.pos().x()
+            self.config["window_pos_y"] = self.pos().y()
+            save_config(self.config)
 
     def set_audio_level(self, level: float):
-        """Alimenta la onda de audio reactiva en la cápsula Zen."""
-        if not self.is_paused:
+        """Alimenta la onda de audio reactiva en la cápsula compacta."""
+        if self.recording_state == RecordingState.RECORDING and not self.is_paused:
             self.audio_wave.set_level(level)
 
     # Gestión de arrastre de la cápsula
@@ -569,12 +1057,4 @@ class MeetingWindow(QWidget):
         self.config["window_pos_x"] = self.pos().x()
         self.config["window_pos_y"] = self.pos().y()
         self.config["window_width"] = self.width()
-        if self.show_text_view:
-            self.config["expanded_height"] = self.height()
         save_config(self.config)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.config["window_width"] = self.width()
-        if self.show_text_view:
-            self.config["expanded_height"] = self.height()

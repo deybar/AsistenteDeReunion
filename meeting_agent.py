@@ -16,9 +16,29 @@ import os
 import re
 import json
 import time
+import logging
 import subprocess
-from typing import List, Dict, Any, Optional
+from urllib.parse import urlparse
+from typing import List, Dict, Any, Optional, Callable
 import requests
+
+logger = logging.getLogger(__name__)
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback_ollama_url(url: str) -> bool:
+    """Verifica que la URL de Ollama apunte estrictamente a loopback local."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in _LOOPBACK_HOSTS
 
 
 class MeetingInsightsAgent:
@@ -26,16 +46,40 @@ class MeetingInsightsAgent:
         self,
         ollama_url: str = "http://localhost:11434",
         ollama_model: str = "qwen2.5:3b",
-        ollama_enabled: bool = True
+        ollama_enabled: bool = True,
+        allow_remote_ollama: bool = False,
     ):
-        self.ollama_url = ollama_url.rstrip("/")
+        self.ollama_url = (ollama_url or "http://localhost:11434").strip().rstrip("/")
         self.ollama_model = ollama_model
-        self.ollama_enabled = ollama_enabled
+        self.allow_remote_ollama = bool(allow_remote_ollama)
+        self._ollama_url_allowed = self._validate_ollama_url(self.ollama_url)
+        self.ollama_enabled = bool(ollama_enabled) and self._ollama_url_allowed
         self._ollama_start_attempted = False
+
+        if ollama_enabled and not self._ollama_url_allowed:
+            logger.warning(
+                "Ollama deshabilitado por política de privacidad: '%s' no es una dirección loopback "
+                "(localhost/127.0.0.1/::1). Activa allow_remote_ollama=True solo si confías en ese servidor.",
+                self.ollama_url,
+            )
+
+    def _validate_ollama_url(self, url: str) -> bool:
+        """Permite solo URLs loopback por defecto; remotos únicamente con allow_remote_ollama=True."""
+        if not url or not isinstance(url, str):
+            return False
+        try:
+            parsed = urlparse(url.strip())
+        except Exception:
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        if self.allow_remote_ollama:
+            return True
+        return is_loopback_ollama_url(url)
 
     def _try_start_ollama_service(self) -> bool:
         """Intenta iniciar el servicio local de Ollama en segundo plano si está instalado."""
-        if self._ollama_start_attempted:
+        if self._ollama_start_attempted or not is_loopback_ollama_url(self.ollama_url):
             return False
         self._ollama_start_attempted = True
 
@@ -95,7 +139,7 @@ class MeetingInsightsAgent:
 
     def is_ollama_available(self) -> bool:
         """Verifica si Ollama está activo; si está instalado pero apagado, intenta levantarlo."""
-        if not self.ollama_enabled:
+        if not self.ollama_enabled or not self._ollama_url_allowed:
             return False
         try:
             resp = requests.get(f"{self.ollama_url}/api/tags", timeout=1.2)
@@ -347,6 +391,8 @@ class MeetingInsightsAgent:
         }
 
     def _generate_with_ollama(self, entries: List[Dict[str, str]]) -> Optional[Dict[str, Any]]:
+        if not self.ollama_enabled or not self._ollama_url_allowed:
+            return None
         lines = []
         for e in entries:
             t_val = e.get("time") or e.get("clock_time") or e.get("time_range") or ""
@@ -402,6 +448,124 @@ class MeetingInsightsAgent:
             parsed = json.loads(response_text)
             return self._normalize_llm_report(parsed, self.ollama_model)
         return None
+
+    # =========================================================================
+    # POST-PROCESAMIENTO DE TRANSCRIPCIÓN (ESTILO WISPR FLOW CON OLLAMA LOCAL)
+    # =========================================================================
+    def polish_transcript(
+        self,
+        entries: List[Dict[str, Any]],
+        custom_glossary: str = "",
+        progress_callback: Optional[Callable[[int, str], None]] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Refina el texto de cada segmento transcrito usando Ollama local:
+        - Limpia muletillas (eh, este, o sea, mmm)
+        - Corrige puntuación y ortografía
+        - Aplica términos técnicos/nombres propios del custom_glossary
+        Conserva exactamente los metadatos y la correspondencia 1-a-1 por [ID].
+        Si Ollama no está habilitado o no responde, devuelve las entradas intactas.
+        """
+        if not self.ollama_enabled or not entries:
+            return entries
+
+        if not self.is_ollama_available():
+            logger.info("Ollama no disponible para polish_transcript; se conservan textos originales.")
+            return entries
+
+        batch_size = 20
+        total = len(entries)
+        polished: List[Dict[str, Any]] = []
+        glossary_clean = (custom_glossary or "").strip()
+        line_re = re.compile(r"^\s*\[(\d+)\]\s*(.+?)\s*$")
+
+        for batch_start in range(0, total, batch_size):
+            batch = entries[batch_start : batch_start + batch_size]
+            if progress_callback:
+                pct = int((batch_start / max(1, total)) * 95)
+                progress_callback(pct, f"Puliendo segmentos {batch_start + 1}-{batch_start + len(batch)} de {total}...")
+
+            input_lines = []
+            for idx, entry in enumerate(batch, start=1):
+                raw_text = str(entry.get("text", "")).replace("\n", " ").strip()
+                input_lines.append(f"[{idx}] {raw_text}")
+
+            glossary_block = (
+                f"Glosario de términos técnicos y nombres propios a respetar: {glossary_clean}\n"
+                if glossary_clean
+                else ""
+            )
+
+            prompt = (
+                "Eres un editor profesional de transcripciones en español (estilo Wispr Flow).\n"
+                "Corrige únicamente las líneas numeradas a continuación:\n"
+                "1. Elimina muletillas orales innecesarias (eh, este, o sea, mmm, ehm, pues cuando sea relleno).\n"
+                "2. Corrige puntuación, acentuación, mayúsculas y ortografía manteniendo el sentido exacto.\n"
+                "3. Aplica correctamente los términos del glosario si aparecen con errores fonéticos.\n"
+                "4. REGLAS ESTRICTAS: Devuelve EXACTAMENTE el mismo número de líneas con el formato `[ID] texto corregido`.\n"
+                "   NO resumas, NO inventes contenido, NO fusiones ni elimines ningún ID, NO agregues explicaciones ni encabezados.\n\n"
+                f"{glossary_block}"
+                "--- SEGMENTOS ---\n"
+                + "\n".join(input_lines)
+                + "\n--- FIN SEGMENTOS ---\n"
+            )
+
+            payload = {
+                "model": self.ollama_model,
+                "prompt": prompt,
+                "stream": True,
+                "keep_alive": "10m",
+                "options": {
+                    "temperature": 0.1,
+                    "num_ctx": 4096,
+                    "num_predict": 1500
+                }
+            }
+
+            parsed_map: Dict[int, str] = {}
+            try:
+                resp = requests.post(
+                    f"{self.ollama_url}/api/generate",
+                    json=payload,
+                    stream=True,
+                    timeout=(5, 90)
+                )
+                if resp.status_code == 200:
+                    chunks = []
+                    for raw_line in resp.iter_lines(decode_unicode=True):
+                        if not raw_line:
+                            continue
+                        try:
+                            obj = json.loads(raw_line)
+                            if obj.get("response"):
+                                chunks.append(obj["response"])
+                            if obj.get("done"):
+                                break
+                        except Exception:
+                            continue
+                    response_text = "".join(chunks)
+                    for out_line in response_text.splitlines():
+                        m = line_re.match(out_line)
+                        if m:
+                            seg_id = int(m.group(1))
+                            seg_txt = m.group(2).strip()
+                            if 1 <= seg_id <= len(batch) and seg_txt:
+                                parsed_map[seg_id] = seg_txt
+                else:
+                    logger.warning("Ollama devolvió HTTP %s en polish_transcript (lote %d).", resp.status_code, batch_start)
+            except Exception as e:
+                logger.warning("Error al pulir lote %d con Ollama: %s", batch_start, e)
+
+            for idx, entry in enumerate(batch, start=1):
+                new_entry = dict(entry)
+                if idx in parsed_map and parsed_map[idx]:
+                    new_entry["text"] = parsed_map[idx]
+                polished.append(new_entry)
+
+        if progress_callback:
+            progress_callback(100, "Refinamiento de texto completado.")
+
+        return polished
 
     # =========================================================================
     # FORMATEADORES PARA ARCHIVO .TXT, MARKDOWN (.MD) Y POPUP VISUAL

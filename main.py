@@ -1,26 +1,42 @@
 """
 Asistente de Reunión Local (100% Offline, Confidencial y Privado).
-Orquestador Principal, Bandeja del Sistema y Control de Instancia Única.
+Orquestador Principal:
+- Grabación de audio maestro (.wav) con control de mute del micrófono del PC
+- Transcripción en paralelo de alta precisión por sesión (sin visor de texto en vivo)
+- Finalización no bloqueante en segundo plano (permite iniciar otra reunión de inmediato)
+- Notificaciones nativas de escritorio al completar cada transcripción
+- Bandeja del sistema y control de instancia única
 """
 
 import os
 import sys
 import queue
 import logging
-from typing import Dict, Any
+from logging.handlers import RotatingFileHandler
+import threading
+from typing import Dict, Any, Optional, List
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-class FlushingFileHandler(logging.FileHandler):
+
+class FlushingRotatingFileHandler(RotatingFileHandler):
     def emit(self, record):
         super().emit(record)
         self.flush()
 
+
 LOG_FILE = os.path.join(APP_DIR, "asistente_reunion.log")
-log_handlers = [FlushingFileHandler(LOG_FILE, encoding="utf-8", mode="a")]
+log_handlers = [
+    FlushingRotatingFileHandler(
+        LOG_FILE,
+        maxBytes=2 * 1024 * 1024,
+        backupCount=2,
+        encoding="utf-8",
+    )
+]
 if sys.stdout is not None:
     log_handlers.append(logging.StreamHandler(sys.stdout))
 
@@ -31,21 +47,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AsistenteReunion.Main")
 
-from PyQt6.QtCore import Qt, QObject, pyqtSignal, QTimer
+from PyQt6.QtCore import Qt, QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-from theme_config import load_config, save_config, get_theme_data, THEMES
+from theme_config import load_config, save_config, get_theme_data
 from audio_mixer_capture import AudioMixerCaptureManager
 from audio_recorder import AudioMeetingRecorder
 from meeting_transcriber import LiveMeetingTranscriber
 from transcript_manager import TranscriptManager
 from meeting_agent import MeetingInsightsAgent
 from summary_dialog import MeetingSummaryDialog
-from meeting_window import MeetingWindow
+from meeting_window import MeetingWindow, RecordingState
 
 SOCKET_NAME = "AsistenteReunion_SingleInstance_2026"
+
 
 def ensure_single_instance(app, on_activate_cb, on_quit_cb=None) -> bool:
     """Evita ejecuciones duplicadas del asistente en segundo plano."""
@@ -80,6 +97,7 @@ def ensure_single_instance(app, on_activate_cb, on_quit_cb=None) -> bool:
         return True
     return True
 
+
 def create_tray_icon_pixmap(theme_key: str = "dark_carbon") -> QPixmap:
     """Dibuja un icono vectorial para la bandeja del sistema."""
     t = get_theme_data(theme_key)
@@ -88,43 +106,65 @@ def create_tray_icon_pixmap(theme_key: str = "dark_carbon") -> QPixmap:
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    # Fondo redondeado
     painter.setBrush(QColor(t.get("card_bg", "#121214")))
     painter.setPen(QColor(t.get("border", "#27272a")))
     painter.drawRoundedRect(2, 2, 28, 28, 8, 8)
 
-    # Símbolo
     painter.setPen(QColor(t.get("text_accent", "#38bdf8")))
     painter.setFont(QFont("Segoe UI Emoji", 13, QFont.Weight.Bold))
     painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "🎙️")
     painter.end()
     return pixmap
 
+
 class SignalBridge(QObject):
-    transcript_received = pyqtSignal(str, str, str, str, float, float)  # timestamp, speaker, text, source_type, t_start, t_end
     audio_level_received = pyqtSignal(float)
     status_received = pyqtSignal(str)
+    model_loaded = pyqtSignal(bool, str)
+    recording_stopped = pyqtSignal(dict)              # audio_meta (rápido, sin esperar transcripción)
+    bg_transcription_done = pyqtSignal(dict, bool)    # result_info, then_generate_summary
+    summary_ready = pyqtSignal(str, dict)             # filepath, report
+    refine_progress = pyqtSignal(str)
+    refine_finished = pyqtSignal(list)                # refined_entries
+    error_occurred = pyqtSignal(str)
+
 
 class MeetingAppController:
     def __init__(self, qapp: QApplication):
         self.qapp = qapp
         self.config = load_config()
 
-        self.audio_queue = queue.Queue(maxsize=100)
+        self.state: RecordingState = RecordingState.LOADING
+        self.last_wav_path: Optional[str] = None
+        self.last_audio_meta: Optional[Dict[str, Any]] = None
+        self._last_notified_md_path: Optional[str] = None
+        self._summary_in_progress: bool = False
+        self._pending_bg_jobs: int = 0
+        self._bg_threads: List[threading.Thread] = []
+
         self.bridge = SignalBridge()
 
         # 1. Grabador de Audio Maestro en Streaming (.wav)
         self.recorder = AudioMeetingRecorder(sample_rate=16000, channels=1)
 
-        # 2. Gestor de Datos Dual (.md + .json + .wav) y Agente de Inteligencia
-        self.transcript_manager = TranscriptManager(base_dir=self.config.get("save_dir", "reuniones"))
+        # 2. Gestor de Datos de la sesión actual / última completada
+        self.save_dir = self.config.get("save_dir", "reuniones")
+        self.transcript_manager = TranscriptManager(
+            save_dir=self.save_dir,
+            auto_create_session=False
+        )
+        self.active_transcript_manager: Optional[TranscriptManager] = None
+        self.active_session_transcriber: Optional[LiveMeetingTranscriber] = None
+
         self.meeting_agent = MeetingInsightsAgent(
             ollama_url=self.config.get("ollama_url", "http://localhost:11434"),
             ollama_model=self.config.get("ollama_model", "qwen2.5:3b"),
-            ollama_enabled=self.config.get("ollama_enabled", True)
+            ollama_enabled=self.config.get("ollama_enabled", True),
+            allow_remote_ollama=bool(self.config.get("allow_remote_ollama", False)),
         )
 
         # 3. Captura de audio multifuente conectado al grabador en streaming
+        self.audio_queue: queue.Queue = queue.Queue(maxsize=1200)
         self.audio_manager = AudioMixerCaptureManager(
             audio_queue=self.audio_queue,
             sample_rate=16000,
@@ -132,48 +172,113 @@ class MeetingAppController:
             on_status=self.bridge.status_received.emit,
             recorder=self.recorder
         )
+        self.audio_manager.set_mic_muted(bool(self.config.get("mic_muted", False)))
 
-        # 4. Transcriptor Whisper multilingüe con timestamps relativos
+        # 4. Motor base Whisper (mantiene el modelo IA y Silero VAD compartidos bajo lock)
         self.transcriber = LiveMeetingTranscriber(
             audio_queue=self.audio_queue,
-            model_size=self.config.get("model_size", "base"),
+            model_size=self.config.get("model_size", "small"),
             language=self.config.get("language", "es"),
             sample_rate=16000,
-            latency_mode=self.config.get("latency_mode", "ultra_fast"),
+            latency_mode=self.config.get("latency_mode", "high_accuracy"),
             user_label=self.config.get("user_label", "Tú"),
-            on_transcript_ready=self.bridge.transcript_received.emit,
+            on_transcript_ready=None,
             on_status=self.bridge.status_received.emit,
             logger=self.transcript_manager
         )
 
-        # 5. Ventana Flotante (HUD Zen / Modo Cápsula)
+        # 5. Ventana Flotante Compacta (Cápsula HUD sin texto en vivo)
         self.window = MeetingWindow(self.config)
 
         # 6. Conexión de señales
         self._connect_signals()
 
-        # 7. Bandeja del sistema
+        # 7. Bandeja del sistema y notificaciones nativas
         self._init_tray_icon()
 
     def _connect_signals(self):
-        self.bridge.transcript_received.connect(self.window.append_transcript_entry)
+        # Señales desde hilos de fondo hacia la UI (Qt Main Thread)
         self.bridge.audio_level_received.connect(self.window.set_audio_level)
+        self.bridge.status_received.connect(self.window.show_status_message)
+        self.bridge.model_loaded.connect(self._on_model_loaded)
+        self.bridge.recording_stopped.connect(self._on_recording_stopped)
+        self.bridge.bg_transcription_done.connect(self._on_bg_transcription_done)
+        self.bridge.summary_ready.connect(self._on_summary_ready)
+        self.bridge.refine_progress.connect(self._on_refine_progress)
+        self.bridge.refine_finished.connect(self._on_refine_finished)
+        self.bridge.error_occurred.connect(self._on_error_occurred)
 
+        # Señales desde la ventana hacia el controlador
+        self.window.start_recording_requested.connect(self.start_recording_session)
+        self.window.stop_recording_requested.connect(lambda: self.stop_recording_session(False))
         self.window.toggle_pause_requested.connect(self._on_toggle_pause)
+        self.window.mic_mute_toggled.connect(self._on_mic_mute_toggled)
         self.window.audio_mode_changed.connect(self._on_audio_mode_changed)
         self.window.new_session_requested.connect(self._on_new_session)
-        self.window.finalize_meeting_requested.connect(self._on_finalize_meeting)
-        self.window.open_file_requested.connect(self.transcript_manager.open_current_file)
-        self.window.open_audio_requested.connect(self.transcript_manager.open_current_audio)
+        self.window.finalize_meeting_requested.connect(self._on_generate_summary)
+        self.window.refine_transcript_requested.connect(self._on_refine_transcript)
+        self.window.glossary_changed.connect(self._on_glossary_changed)
+        self.window.refine_model_changed.connect(self._on_refine_model_changed)
+        self.window.open_file_requested.connect(self._open_latest_file)
+        self.window.open_audio_requested.connect(self._open_latest_audio)
         self.window.open_folder_requested.connect(self.transcript_manager.open_folder)
         self.window.theme_changed.connect(self._on_theme_changed)
-        self.window.latency_mode_changed.connect(self.transcriber.set_latency_mode)
+        self.window.latency_mode_changed.connect(self._on_latency_mode_changed)
         self.window.model_changed.connect(self._on_model_changed)
-        self.window.language_changed.connect(self.transcriber.set_language)
+        self.window.language_changed.connect(self._on_language_changed)
+
+    def _on_mic_mute_toggled(self, muted: bool):
+        self.audio_manager.set_mic_muted(muted)
+        logger.info("Micrófono del PC %s.", "SILENCIADO" if muted else "ACTIVO")
+        self.window.show_status_message("🔇 Mic silenciado" if muted else "🎙️ Mic activo")
+
+    def _on_latency_mode_changed(self, mode_key: str):
+        self.transcriber.set_latency_mode(mode_key)
+        if self.active_session_transcriber is not None:
+            self.active_session_transcriber.set_latency_mode(mode_key)
+
+    def _on_language_changed(self, lang_code: str):
+        self.transcriber.set_language(lang_code)
+        if self.active_session_transcriber is not None:
+            self.active_session_transcriber.set_language(lang_code)
 
     def _on_model_changed(self, new_model: str):
         logger.info(f"Cambiando modelo Whisper a: {new_model}")
-        self.transcriber.change_model_size(new_model)
+        self.transcriber.change_model_size(
+            new_model,
+            on_done=lambda ok, msg: self.bridge.model_loaded.emit(ok, msg)
+        )
+
+    def _on_glossary_changed(self, glossary_text: str):
+        logger.info("Actualizando glosario técnico personalizado.")
+        self.config["custom_glossary"] = glossary_text
+        save_config(self.config)
+        self.transcriber.set_custom_glossary(glossary_text)
+        if self.active_session_transcriber is not None:
+            self.active_session_transcriber.set_custom_glossary(glossary_text)
+
+    def _on_refine_model_changed(self, refine_model: str):
+        logger.info(f"Modelo de refinamiento configurado en: {refine_model}")
+        self.config["refine_model_size"] = refine_model
+        save_config(self.config)
+
+    def _open_latest_file(self):
+        if self._last_notified_md_path and os.path.exists(self._last_notified_md_path):
+            try:
+                os.startfile(self._last_notified_md_path)
+                return
+            except Exception as e:
+                logger.warning("No se pudo abrir archivo notificado: %s", e)
+        self.transcript_manager.open_current_file()
+
+    def _open_latest_audio(self):
+        if self.last_wav_path and os.path.exists(self.last_wav_path):
+            try:
+                os.startfile(self.last_wav_path)
+                return
+            except Exception as e:
+                logger.warning("No se pudo abrir último WAV: %s", e)
+        self.transcript_manager.open_current_audio()
 
     def _init_tray_icon(self):
         self.tray_icon = QSystemTrayIcon(self.window)
@@ -181,16 +286,16 @@ class MeetingAppController:
         self.tray_icon.setToolTip("Asistente de Reunión Local (100% Offline)")
 
         menu = QMenu()
-        act_show = menu.addAction("Mostrar Ventana Flotante")
+        act_show = menu.addAction("Mostrar Cápsula Flotante")
         act_show.triggered.connect(self._activate_window)
 
         act_minuta = menu.addAction("✨ Generar Minuta y Compromisos")
-        act_minuta.triggered.connect(self._on_finalize_meeting)
+        act_minuta.triggered.connect(self._on_generate_summary)
 
         menu.addSeparator()
 
-        act_file = menu.addAction("📄 Abrir Archivo .txt Actual")
-        act_file.triggered.connect(self.transcript_manager.open_current_file)
+        act_file = menu.addAction("📄 Abrir Última Transcripción (.md)")
+        act_file.triggered.connect(self._open_latest_file)
 
         act_folder = menu.addAction("📂 Abrir Carpeta de Reuniones")
         act_folder.triggered.connect(self.transcript_manager.open_folder)
@@ -202,7 +307,21 @@ class MeetingAppController:
 
         self.tray_icon.setContextMenu(menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.messageClicked.connect(self._open_latest_file)
         self.tray_icon.show()
+
+    def _notify_user(self, title: str, message: str):
+        """Envía una notificación nativa de Windows en la bandeja del sistema."""
+        try:
+            if self.tray_icon and QSystemTrayIcon.supportsMessages():
+                self.tray_icon.showMessage(
+                    title,
+                    message,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    7000
+                )
+        except Exception as e:
+            logger.warning("No se pudo mostrar notificación del sistema: %s", e)
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -213,43 +332,267 @@ class MeetingAppController:
 
     def _activate_window(self):
         self.window.showNormal()
-        self.window.show()
-        self.window.raise_()
-        self.window.activateWindow()
+        self.window.desktop_controller.bring_to_current_desktop_and_screen(activate=True)
 
-    def _on_toggle_pause(self):
-        paused = self.window.is_paused
-        self.audio_manager.set_paused(paused)
+    def _on_model_loaded(self, success: bool, msg: str):
+        if success:
+            glossary = self.config.get("custom_glossary", "")
+            self.transcriber.set_custom_glossary(glossary)
 
-    def _on_audio_mode_changed(self, new_mode: str):
-        logger.info(f"Cambiando modo de audio a: {new_mode}")
-        self.audio_manager.stop()
+            if self.state == RecordingState.LOADING:
+                if self.config.get("auto_record_on_start", False):
+                    logger.info("Modelo IA cargado. auto_record_on_start=True -> Iniciando grabación...")
+                    self.start_recording_session()
+                else:
+                    logger.info("Modelo IA cargado (%s). Listo en espera (IDLE).", self.transcriber.model_size)
+                    self.state = RecordingState.IDLE
+                    self.window.set_recording_state(RecordingState.IDLE, "Listo para grabar")
+                    self.window.show_status_message(f"✓ IA lista ({self.transcriber.model_size})")
+            else:
+                self.window.show_status_message(f"✓ Modelo {self.transcriber.model_size} listo")
+        else:
+            logger.error(f"Error cargando modelo Whisper: {msg}")
+            self.state = RecordingState.IDLE
+            self.window.set_recording_state(RecordingState.IDLE, "⚠️ Error IA")
+            self.window.show_status_message(f"❌ Error IA: {msg}")
+
+    def start_recording_session(self):
+        """
+        Inicia una nueva sesión aislada de grabación + transcripción paralela de alta precisión.
+        Puede iniciarse inmediatamente aunque una sesión anterior siga finalizando en 2º plano.
+        """
+        if self.state in (
+            RecordingState.RECORDING,
+            RecordingState.PAUSED,
+            RecordingState.STOPPING,
+            RecordingState.REFINING,
+            RecordingState.LOADING
+        ):
+            return
+
+        logger.info("Iniciando nueva sesión de grabación con transcripción paralela en segundo plano...")
+
+        # Crear gestor y cola aislados para esta reunión
+        session_tm = TranscriptManager(save_dir=self.save_dir, auto_create_session=True)
+        session_queue: queue.Queue = queue.Queue(maxsize=1200)
+        session_tx = self.transcriber.create_session_transcriber(
+            audio_queue=session_queue,
+            transcript_manager=session_tm,
+            on_transcript_ready=None,
+            on_status=None
+        )
+
+        self.active_transcript_manager = session_tm
+        self.active_session_transcriber = session_tx
+        self.transcript_manager = session_tm
+        self.audio_queue = session_queue
+
+        self.window.reset_timer()
+        self.last_audio_meta = None
+
+        audio_mode = self.config.get("audio_mode", "mixed")
+        channels = 2 if audio_mode == "mixed" else 1
+        wav_path = session_tm.get_current_wav_path()
+        self.last_wav_path = wav_path
+
+        self.recorder.start_recording(wav_path, sample_rate=16000, channels=channels)
+        self.audio_manager.set_audio_queue(session_queue)
+        self.audio_manager.set_paused(False)
+        self.audio_manager.set_mic_muted(self.window.is_mic_muted)
         self.audio_manager.start(
-            mode=new_mode,
+            mode=audio_mode,
             loopback_device_index=self.config.get("loopback_device_index"),
             mic_device_index=self.config.get("mic_device_index")
         )
+        session_tx.start()
 
-    def _on_new_session(self):
-        audio_meta = self.recorder.stop_recording()
-        if not self.transcript_manager.is_finalized() and len(self.transcript_manager.get_entries()) > 0:
-            self.transcript_manager.finalize_meeting(self.meeting_agent, audio_metadata=audio_meta)
+        self.state = RecordingState.RECORDING
+        badge = "🔇 Grabando (Mic off)" if self.window.is_mic_muted else "🎙️ Grabando"
+        self.window.set_recording_state(RecordingState.RECORDING, badge)
+        logger.info("Sesión %s iniciada (%s, %dch).", session_tm.session_id, audio_mode, channels)
 
-        self.transcriber.reset_session()
-        self.recorder.start_recording(self.transcript_manager.get_current_wav_path())
-        self.window.reset_timer()
-        logger.info("Nueva sesión de reunión sincronizada iniciada")
+    def stop_recording_session(self, then_generate_summary: bool = False):
+        """
+        Detiene el audio en <0.2s y delega la transcripción restante a un trabajo en 2º plano
+        sin bloquear la interfaz ni impedir iniciar una nueva reunión.
+        """
+        if self.state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            if then_generate_summary:
+                self._generate_summary_async(self.transcript_manager, self.last_audio_meta)
+            return
 
-    def _on_finalize_meeting(self):
-        """Dispara el análisis del agente, cierra el audio WAV y muestra el diálogo con los compromisos."""
-        logger.info("Finalizando reunión, cerrando audio maestro y extrayendo compromisos...")
-        audio_meta = self.recorder.stop_recording()
-        filepath, report = self.transcript_manager.finalize_meeting(
-            self.meeting_agent,
-            audio_metadata=audio_meta
+        logger.info("Deteniendo captura de audio y delegando transcripción restante a segundo plano...")
+        self.state = RecordingState.STOPPING
+        self.window.set_recording_state(RecordingState.STOPPING, "⏳ Cerrando WAV...")
+
+        session_tx = self.active_session_transcriber
+        session_tm = self.active_transcript_manager
+        self.active_session_transcriber = None
+        self.active_transcript_manager = None
+
+        def _fast_stop_worker():
+            try:
+                self.audio_manager.stop()
+                audio_meta = self.recorder.stop_recording() or {}
+            except Exception as e:
+                logger.exception("Error cerrando grabación de audio")
+                self.bridge.error_occurred.emit(f"Error al detener audio: {e}")
+                audio_meta = {}
+
+            # Liberar la UI inmediatamente
+            self.bridge.recording_stopped.emit(audio_meta)
+
+            # Continuar procesando en segundo plano el audio pendiente de esta sesión
+            if session_tx is not None:
+                def _on_done(result: Dict[str, Any]):
+                    self.bridge.bg_transcription_done.emit(result, then_generate_summary)
+
+                bg_t = session_tx.finish_in_background(audio_meta=audio_meta, on_complete=_on_done)
+                self._bg_threads.append(bg_t)
+                self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+            elif then_generate_summary and session_tm is not None:
+                self.bridge.bg_transcription_done.emit(
+                    {"transcript_manager": session_tm, "audio_meta": audio_meta},
+                    True
+                )
+
+        threading.Thread(target=_fast_stop_worker, daemon=True).start()
+
+    def _on_recording_stopped(self, audio_meta: Dict[str, Any]):
+        """Se ejecuta en <0.2s tras detener el WAV: deja la app lista para otra reunión al instante."""
+        self.last_audio_meta = audio_meta
+        wav_path = audio_meta.get("filepath") or self.last_wav_path
+        if wav_path and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+            self.last_wav_path = wav_path
+            self.window.set_has_recorded_audio(True)
+
+        self._pending_bg_jobs += 1
+        self.window.set_background_jobs_count(self._pending_bg_jobs)
+
+        self.state = RecordingState.STOPPED
+        dur = audio_meta.get("duration_formatted", "")
+        badge = f"⏳ Procesando ({dur})" if dur else "⏳ Transcribiendo..."
+        self.window.set_recording_state(RecordingState.STOPPED, badge)
+        logger.info("Audio cerrado (%s). Interfaz liberada; transcripción finalizando en segundo plano.", dur)
+
+    def _on_bg_transcription_done(self, result: Dict[str, Any], then_generate_summary: bool):
+        """Se dispara cuando una sesión terminó de transcribir todo el audio restante en 2º plano."""
+        self._pending_bg_jobs = max(0, self._pending_bg_jobs - 1)
+        self.window.set_background_jobs_count(self._pending_bg_jobs)
+
+        if result.get("error"):
+            logger.error("Error en transcripción en segundo plano: %s", result["error"])
+            self._notify_user("⚠️ Error en transcripción", str(result["error"]))
+            return
+
+        tm = result.get("transcript_manager")
+        if tm is not None and self.state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            self.transcript_manager = tm
+
+        session_id = result.get("session_id") or (tm.session_id if tm else "reunión")
+        md_path = result.get("md_path") or (tm.get_current_filepath() if tm else None)
+        total_segments = int(result.get("total_segments", 0))
+        dur = result.get("duration_formatted", "")
+
+        if md_path:
+            self._last_notified_md_path = md_path
+        if result.get("wav_path"):
+            self.last_wav_path = result["wav_path"]
+            self.window.set_has_recorded_audio(True)
+
+        logger.info(
+            "Transcripción en segundo plano completada: %s (%s, %d segmentos).",
+            session_id,
+            dur,
+            total_segments
         )
 
-        # Mostrar cuadro de diálogo interactivo
+        # Actualizar badge solo si no estamos grabando otra reunión en este momento
+        if self.state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            self.window.show_status_message(f"✅ Lista ({total_segments} seg)")
+
+        # Notificación nativa de escritorio
+        dur_txt = f" ({dur})" if dur else ""
+        self._notify_user(
+            "✅ Transcripción terminada",
+            f"{session_id}{dur_txt} — {total_segments} segmentos guardados. Haz clic para abrir."
+        )
+
+        if then_generate_summary and tm is not None:
+            self._generate_summary_async(tm, result.get("audio_meta"))
+
+    def _on_toggle_pause(self):
+        if self.state not in (RecordingState.RECORDING, RecordingState.PAUSED):
+            return
+        paused = self.window.is_paused
+        self.state = RecordingState.PAUSED if paused else RecordingState.RECORDING
+        self.audio_manager.set_paused(paused)
+
+    def _on_audio_mode_changed(self, new_mode: str):
+        logger.info(f"Preferencia de modo de audio actualizada a: {new_mode}")
+        self.config["audio_mode"] = new_mode
+        save_config(self.config)
+
+        if self.state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            self.audio_manager.stop()
+            self.audio_manager.start(
+                mode=new_mode,
+                loopback_device_index=self.config.get("loopback_device_index"),
+                mic_device_index=self.config.get("mic_device_index")
+            )
+        else:
+            self.window.show_status_message(f"✓ Audio: {new_mode}")
+
+    def _on_new_session(self):
+        """Inicia una sesión limpia: si está grabando, detiene primero."""
+        if self.state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            self.stop_recording_session(then_generate_summary=False)
+        else:
+            self.window.reset_timer()
+            self.state = RecordingState.IDLE
+            self.window.set_recording_state(RecordingState.IDLE, "Listo para grabar")
+            logger.info("Nueva sesión lista.")
+
+    def _on_generate_summary(self):
+        """Genera la minuta ejecutiva; si está grabando, detiene y espera a que termine la transcripción."""
+        if self._summary_in_progress or self.state in (RecordingState.LOADING, RecordingState.STOPPING, RecordingState.REFINING):
+            return
+
+        if self.state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            self.stop_recording_session(then_generate_summary=True)
+            return
+
+        if not self.transcript_manager.has_active_session() and not self.transcript_manager.get_entries():
+            self.window.show_status_message("⚠️ Sin transcripción")
+            return
+
+        self._generate_summary_async(self.transcript_manager, self.last_audio_meta)
+
+    def _generate_summary_async(self, tm: TranscriptManager, audio_meta: Optional[Dict[str, Any]] = None):
+        if self._summary_in_progress:
+            return
+        self._summary_in_progress = True
+        self.window.show_status_message("✨ Generando minuta...")
+
+        def _summary_worker():
+            try:
+                filepath, report = tm.finalize_meeting(
+                    self.meeting_agent,
+                    audio_metadata=audio_meta
+                )
+                self.bridge.summary_ready.emit(filepath or "", report or {})
+            except Exception as e:
+                logger.exception("Error al generar minuta")
+                self.bridge.error_occurred.emit(f"Error al generar minuta: {e}")
+            finally:
+                self._summary_in_progress = False
+
+        threading.Thread(target=_summary_worker, daemon=True).start()
+
+    def _on_summary_ready(self, filepath: str, report: Dict[str, Any]):
+        self.window.show_status_message("✓ Minuta lista")
+        if filepath:
+            self._last_notified_md_path = filepath
         dialog = MeetingSummaryDialog(
             report=report,
             filepath=filepath,
@@ -258,50 +601,106 @@ class MeetingAppController:
         )
         dialog.exec()
 
+    def _on_refine_transcript(self):
+        """Retranscribe el archivo .wav grabado con mayor precisión y aplica pulido IA opcional."""
+        if self.state not in (RecordingState.STOPPED, RecordingState.IDLE):
+            self.window.show_status_message("⚠️ Detén antes")
+            return
+
+        wav_path = self.last_wav_path or self.transcript_manager.get_current_wav_path()
+        if not wav_path or not os.path.exists(wav_path) or os.path.getsize(wav_path) <= 44:
+            self.window.show_status_message("⚠️ Sin archivo WAV")
+            return
+
+        refine_model = self.config.get("refine_model_size", "small")
+        use_llm = self.config.get("post_process_llm", True)
+        glossary = self.config.get("custom_glossary", "")
+        target_tm = self.transcript_manager
+
+        self.state = RecordingState.REFINING
+        self.window.set_recording_state(RecordingState.REFINING, f"🎯 Refinando ({refine_model})")
+
+        def _progress_cb(*args):
+            msg = args[-1] if args else ""
+            self.bridge.refine_progress.emit(str(msg))
+
+        def _refine_worker():
+            try:
+                refined = self.transcriber.retranscribe_wav_file(
+                    wav_path,
+                    model_size=refine_model,
+                    progress_callback=_progress_cb
+                )
+                if use_llm and refined and hasattr(self.meeting_agent, "polish_transcript"):
+                    _progress_cb("✨ Puliendo redacción con IA...")
+                    refined = self.meeting_agent.polish_transcript(
+                        refined,
+                        custom_glossary=glossary,
+                        progress_callback=_progress_cb
+                    )
+                target_tm.replace_entries(refined or [])
+                self.bridge.refine_finished.emit(target_tm.get_entries())
+            except Exception as e:
+                logger.exception("Error durante el refinamiento post-reunión")
+                self.bridge.error_occurred.emit(f"Error al refinar: {e}")
+
+        threading.Thread(target=_refine_worker, daemon=True).start()
+
+    def _on_refine_progress(self, msg: str):
+        self.window.show_status_message(msg)
+
+    def _on_refine_finished(self, refined_entries: List[Dict[str, Any]]):
+        self.state = RecordingState.STOPPED
+        self.window.set_recording_state(RecordingState.STOPPED, f"✅ Refinado ({len(refined_entries)})")
+        self._notify_user(
+            "✅ Refinamiento completado",
+            f"Transcripción refinada ({len(refined_entries)} segmentos) guardada en .md/.json."
+        )
+
+    def _on_error_occurred(self, err_msg: str):
+        logger.error(err_msg)
+        if self.state == RecordingState.REFINING:
+            self.state = RecordingState.STOPPED
+            self.window.set_recording_state(RecordingState.STOPPED, "⚠️ Error")
+        self.window.show_status_message(f"❌ {err_msg}")
+
     def _on_theme_changed(self, theme_key: str):
         self.tray_icon.setIcon(QIcon(create_tray_icon_pixmap(theme_key)))
 
     def start(self):
         self.window.showNormal()
-        self.window.show()
-        self.window.raise_()
-        self.window.activateWindow()
+        self.window.desktop_controller.bring_to_current_desktop_and_screen(activate=True)
 
-        # Iniciar carga de modelos en segundo plano
         def on_model_loaded(success: bool, msg: str):
-            if success:
-                logger.info("Modelo de IA cargado. Iniciando captura y grabación de audio sincronizado...")
-                # Iniciar grabación en streaming continuo del archivo WAV maestro
-                self.recorder.start_recording(self.transcript_manager.get_current_wav_path())
-
-                # Iniciar captura de audio
-                self.audio_manager.start(
-                    mode=self.config.get("audio_mode", "mixed"),
-                    loopback_device_index=self.config.get("loopback_device_index"),
-                    mic_device_index=self.config.get("mic_device_index")
-                )
-                self.transcriber.start()
+            self.bridge.model_loaded.emit(success, msg)
 
         self.transcriber.initialize_model_async(callback=on_model_loaded)
 
     def quit_application(self):
         logger.info("Cerrando Asistente de Reunión...")
-        audio_meta = self.recorder.stop_recording()
-        if not self.transcript_manager.is_finalized() and len(self.transcript_manager.get_entries()) > 0:
-            try:
-                self.transcript_manager.finalize_meeting(self.meeting_agent, audio_metadata=audio_meta)
-            except Exception:
-                pass
+        try:
+            self.audio_manager.stop()
+            audio_meta = self.recorder.stop_recording()
+            if self.active_session_transcriber is not None:
+                self.active_session_transcriber.flush_and_stop(timeout=12.0)
+                if self.active_transcript_manager is not None:
+                    self.active_transcript_manager.finalize_transcription(audio_metadata=audio_meta)
+            # Esperar brevemente a trabajos en segundo plano activos antes de salir
+            for t in list(self._bg_threads):
+                if t.is_alive():
+                    t.join(timeout=8.0)
+        except Exception as e:
+            logger.error(f"Error al cerrar limpiamente: {e}")
 
-        self.audio_manager.stop()
-        self.transcriber.stop()
         self.qapp.quit()
+
 
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
     controller = None
+
     def activate_cb():
         if controller:
             controller._activate_window()
@@ -319,6 +718,7 @@ def main():
     controller.start()
 
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()

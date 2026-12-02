@@ -6,34 +6,50 @@ Faster-Whisper con contexto continuo y bloqueo estricto de bucles de alucinació
 """
 
 import re
-import threading
-import queue
 import os
+import wave
+import queue
+import logging
+import difflib
+import threading
 from collections import deque
-from datetime import datetime
-from typing import Optional, Callable, Dict, Any
+from datetime import datetime, timedelta
+from typing import Optional, Callable, Dict, Any, List
 import numpy as np
 from scipy import signal as scipy_signal
 from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model
 
-from speaker_diarizer import MeetingSpeakerDiarizer
+from speaker_diarizer import MeetingSpeakerDiarizer, AcousticSpeakerDiarizer
 from transcript_manager import TranscriptManager
+
+_log = logging.getLogger(__name__)
 
 # Presets de latencia con ventanas naturales para evitar cortes a mitad de palabra
 LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "high_accuracy": {
+        "name": "🎯 Alta Precisión en Paralelo (Recomendado)",
+        "min_speech": 4.0,       # Acumula frases completas (>=4s) antes de cortar en pausa
+        "max_speech": 22.0,      # Bloques largos de hasta 22s con contexto completo
+        "pause_trigger": 1.15,   # Solo corta ante pausas naturales reales (>=1.15s)
+        "silence_rms": 0.008,
+        "beam_size": 5,
+        "best_of": 5,
+        "vad_filter": True,
+        "use_segment_timestamps": True
+    },
     "ultra_fast": {
         "name": "⚡ Ultra-Rápido (~1.5s)",
         "min_speech": 0.55,      # 550 ms mínimo de habla neuronal
-        "max_speech": 5.4,       # Ventana máxima antes de buscar valle entre palabras
-        "pause_trigger": 0.35,   # 350 ms de pausa natural disparan transcripción
+        "max_speech": 6.0,       # Ventana máxima antes de buscar valle entre palabras
+        "pause_trigger": 0.42,   # 420 ms de pausa natural disparan transcripción
         "silence_rms": 0.008     # Umbral fallback solo para tests sintéticos sin modelo
     },
     "balanced": {
         "name": "⚖️ Equilibrado (~2.5s)",
-        "min_speech": 0.75,
-        "max_speech": 7.2,
-        "pause_trigger": 0.45,
+        "min_speech": 0.90,
+        "max_speech": 8.5,
+        "pause_trigger": 0.55,
         "silence_rms": 0.008
     },
     "extended": {
@@ -45,55 +61,14 @@ LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     }
 }
 
-_TECH_PROMPT_ES = (
-    "Hola, en esta sesión hablaremos de Espressif, el dispositivo ESP-Mosaico, "
-    "placas ESP8266 y ESP32, Arduino, microcontroladores e inteligencia artificial."
-)
-
-_TECH_PROMPT_EN = (
-    "Hello, in this technical session we discuss Raspberry Pi, Arduino, ESP32 "
-    "microcontrollers, hardware architecture, IoT prototyping, and software engineering."
-)
-
-_TECH_CORRECTIONS_ES = [
-    (
-        re.compile(r"\bmicro\s+controlador(?:es)?\b", re.IGNORECASE),
-        lambda m: "microcontroladores" if m.group(0).lower().endswith("es") else "microcontrolador"
-    ),
-    (
-        re.compile(r"\b(?:conmigo|mímico|micoc?)\s+controlador(?:es)?\b", re.IGNORECASE),
-        lambda m: "microcontroladores" if m.group(0).lower().endswith("es") else "microcontrolador"
-    ),
-    (
-        re.compile(r"\bmicocontrolador(?:es)?\b", re.IGNORECASE),
-        lambda m: "microcontroladores" if m.group(0).lower().endswith("es") else "microcontrolador"
-    ),
-    (re.compile(r"\b(?:que\s+se\s+pemos\s+aco|espmosico|esp\s+mosaico)\b", re.IGNORECASE), "ESP-Mosaico"),
-    (re.compile(r"\b(?:psp|sp|esp)\s*-?\s*8266\b", re.IGNORECASE), "ESP8266"),
-    (re.compile(r"\besp\s*-?\s*p?32\b", re.IGNORECASE), "ESP32"),
-    (re.compile(r"\bexpressif\b", re.IGNORECASE), "Espressif"),
-    (re.compile(r"\bespressif\b", re.IGNORECASE), "Espressif"),
-    (re.compile(r"\bplaca\s+(?:a\s+2\s+áreas|segunda\s+área)\b", re.IGNORECASE), "placa secundaria"),
-    (re.compile(r"\b(?:suelcosis\s*tema|suelco\s+sistema)\b", re.IGNORECASE), "su ecosistema"),
-    (re.compile(r"\bcon\s+vetrólica\b", re.IGNORECASE), "con electrónica"),
-    (re.compile(r"\bdispuesto\s+positivo\b", re.IGNORECASE), "dispositivo"),
-]
-
-
-def _refine_technical_text(text: str, language: str = "es") -> str:
-    """Corrige confusiones fonéticas frecuentes de vocabulario técnico tras la inferencia ASR."""
-    if not text or language == "en":
-        return text
-    refined = text
-    for pattern, repl in _TECH_CORRECTIONS_ES:
-        refined = pattern.sub(repl, refined)
-    return refined
+LATENCY_MODES = LATENCY_PRESETS
 
 _HALLUCINATIONS = {
     ".", "..", "...", "y", "a", "e", "o", "u",
     "you", "thank you.", "thank you", "bye.", "gracias",
     "subtítulos", "subtitulado", "subtítulos por la comunidad de amara.org",
-    "suscríbete al canal", "thanks for watching."
+    "suscríbete al canal", "thanks for watching.",
+    "¿qué es eso?", "qué es eso", "¿no?", "y...", "en...", "ehm...", "gracias por ver"
 }
 
 
@@ -122,44 +97,53 @@ class LiveMeetingTranscriber:
     def __init__(
         self,
         audio_queue: queue.Queue,
-        model_size: str = "base",
+        model_size: str = "small",
         language: str = "es",
         sample_rate: int = 16000,
-        latency_mode: str = "ultra_fast",
+        latency_mode: str = "high_accuracy",
         user_label: str = "Tú",
         on_transcript_ready: Optional[Callable[[str, str, str, str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
-        logger: Optional[TranscriptManager] = None
+        logger: Optional[TranscriptManager] = None,
+        shared_whisper_model: Optional[WhisperModel] = None,
+        shared_vad_model: Optional[Any] = None,
+        shared_model_lock: Optional[threading.Lock] = None
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
         self.language = language
         self.sample_rate = sample_rate
-        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "ultra_fast"
+        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "high_accuracy"
         self.user_label = user_label
         self.on_transcript_ready = on_transcript_ready
         self.on_status = on_status
         self.logger = logger
 
-        self.whisper_model: Optional[WhisperModel] = None
+        self.whisper_model: Optional[WhisperModel] = shared_whisper_model
+        self._model_lock: threading.Lock = shared_model_lock if shared_model_lock is not None else threading.Lock()
         self.diarizer = MeetingSpeakerDiarizer(user_label=self.user_label)
+        self.custom_glossary: str = ""
 
-        try:
-            self.vad_model = get_vad_model()
-        except Exception:
-            self.vad_model = None
+        if shared_vad_model is not None:
+            self.vad_model = shared_vad_model
+        else:
+            try:
+                self.vad_model = get_vad_model()
+            except Exception as e:
+                _log.warning("No se pudo inicializar Silero VAD en __init__: %s", e)
+                self.vad_model = None
 
         # Coeficientes del filtro pasa-altos 80 Hz para limpiar zumbido eléctrico
         nyq = max(4000.0, self.sample_rate / 2.0)
         self._hp_b, self._hp_a = scipy_signal.butter(2, 80.0 / nyq, btype="highpass")
 
-        # Cola desacoplada para frases consolidadas de ambos canales
-        self._transcribe_queue: queue.Queue = queue.Queue(maxsize=32)
+        # Cola desacoplada y amplia para bloques consolidados de ambos canales sin descartes
+        self._transcribe_queue: queue.Queue = queue.Queue(maxsize=128)
         self._last_context: Dict[str, str] = {"mic": "", "pc": ""}
         self._last_emitted_text: Dict[str, str] = {"mic": "", "pc": ""}
 
         self.is_running = False
-        self.is_model_loaded = False
+        self.is_model_loaded = shared_whisper_model is not None
         self._drain_on_stop = False
         self._audio_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
@@ -179,6 +163,24 @@ class LiveMeetingTranscriber:
         label = {"es": "Español (Ultra-rápido)", "auto": "Detección Automática", "en": "Inglés"}.get(new_lang, new_lang)
         self.update_status(f"Idioma: {label}")
 
+    def set_custom_glossary(self, glossary_text: str):
+        """Configura un glosario opcional de términos técnicos y nombres propios para el prompt ASR."""
+        self.custom_glossary = (glossary_text or "").strip()
+
+    def _build_initial_prompt(self, prev_ctx: str = "") -> str:
+        """Construye un initial_prompt neutro y configurable sin sesgos de dominio hardcodeados."""
+        if self.language == "en":
+            base = "Accurate transcription of a professional meeting in English."
+            if self.custom_glossary:
+                base += f" Technical terms and proper nouns: {self.custom_glossary}"
+        else:
+            base = "Transcripción precisa de una reunión profesional en español."
+            if self.custom_glossary:
+                base += f" Términos técnicos y nombres propios: {self.custom_glossary}"
+        if prev_ctx:
+            return f"{base} {prev_ctx}".strip()
+        return base
+
     def change_model_size(self, new_model_size: str, on_done: Optional[Callable] = None):
         if new_model_size != self.model_size:
             self.model_size = new_model_size
@@ -193,9 +195,10 @@ class LiveMeetingTranscriber:
         self,
         audio: np.ndarray,
         target_peak: float = 0.65,
-        max_gain: float = 12.0
+        max_gain: float = 12.0,
+        source: str = "pc"
     ) -> np.ndarray:
-        """Elimina offset DC, ruido sub-80Hz y aplica ganancia adaptativa (AGC) para voces bajas."""
+        """Elimina offset DC, ruido sub-80Hz y aplica ganancia adaptativa (AGC) diferenciada por fuente."""
         if len(audio) == 0:
             return audio.astype(np.float32)
 
@@ -203,11 +206,18 @@ class LiveMeetingTranscriber:
         if len(clean) > 16:
             clean = scipy_signal.lfilter(self._hp_b, self._hp_a, clean).astype(np.float32)
 
+        if source == "mic":
+            effective_max_gain = min(max_gain, 8.5)
+            min_peak = 0.0025
+        else:
+            effective_max_gain = max_gain
+            min_peak = 0.0015
+
         peak = float(np.max(np.abs(clean)))
-        if peak > 0.0015:
+        if peak > min_peak:
             p95 = float(np.percentile(np.abs(clean), 95))
             ref_level = max(p95 * 1.5, peak * 0.70, 1e-5)
-            gain = min(max_gain, target_peak / ref_level)
+            gain = min(effective_max_gain, target_peak / ref_level)
             clean = np.clip(clean * gain, -0.95, 0.95).astype(np.float32)
         return clean
 
@@ -234,7 +244,8 @@ class LiveMeetingTranscriber:
         try:
             probs = self.vad_model(vad_in)
             return float(np.max(probs))
-        except Exception:
+        except Exception as e:
+            _log.warning("Error en inferencia Silero VAD: %s", e)
             return 0.0
 
     @staticmethod
@@ -287,8 +298,8 @@ class LiveMeetingTranscriber:
                 if self.vad_model is None:
                     try:
                         self.vad_model = get_vad_model()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        _log.warning("No se pudo cargar Silero VAD durante inicialización: %s", e)
 
                 try:
                     self.whisper_model = WhisperModel(
@@ -315,6 +326,7 @@ class LiveMeetingTranscriber:
                 if callback:
                     callback(True, "Modelo cargado con éxito")
             except Exception as e:
+                _log.warning("Error al cargar modelo Whisper: %s", e)
                 self.update_status(f"Error al cargar modelo Whisper: {e}")
                 if callback:
                     callback(False, str(e))
@@ -322,11 +334,30 @@ class LiveMeetingTranscriber:
         thread = threading.Thread(target=_load, daemon=True)
         thread.start()
 
+    @staticmethod
+    def _drain_queue(q: queue.Queue) -> int:
+        drained = 0
+        while True:
+            try:
+                q.get_nowait()
+                drained += 1
+            except queue.Empty:
+                break
+        return drained
+
     def start(self):
-        """Inicia los hilos de segmentación de audio e inferencia."""
+        """Inicia los hilos de segmentación de audio e inferencia con colas limpias."""
         with self._lock:
             if self.is_running:
                 return
+            dropped_audio = self._drain_queue(self.audio_queue)
+            dropped_seg = self._drain_queue(self._transcribe_queue)
+            if dropped_audio or dropped_seg:
+                _log.warning(
+                    "Limpieza de inicio de sesión: descartados %d chunks en audio_queue y %d en _transcribe_queue",
+                    dropped_audio,
+                    dropped_seg
+                )
             self._drain_on_stop = False
             self.is_running = True
 
@@ -353,6 +384,72 @@ class LiveMeetingTranscriber:
         if worker_t is not None and worker_t.is_alive():
             worker_t.join(timeout=timeout)
 
+    def create_session_transcriber(
+        self,
+        audio_queue: queue.Queue,
+        transcript_manager: TranscriptManager,
+        on_transcript_ready: Optional[Callable] = None,
+        on_status: Optional[Callable[[str], None]] = None
+    ) -> "LiveMeetingTranscriber":
+        """
+        Crea una instancia aislada por sesión que comparte el modelo Whisper y Silero VAD
+        bajo lock thread-safe, permitiendo finalizar sesiones en segundo plano mientras
+        otra reunión ya está grabando.
+        """
+        session_tx = LiveMeetingTranscriber(
+            audio_queue=audio_queue,
+            model_size=self.model_size,
+            language=self.language,
+            sample_rate=self.sample_rate,
+            latency_mode=self.latency_mode,
+            user_label=self.user_label,
+            on_transcript_ready=on_transcript_ready,
+            on_status=on_status,
+            logger=transcript_manager,
+            shared_whisper_model=self.whisper_model,
+            shared_vad_model=self.vad_model,
+            shared_model_lock=self._model_lock
+        )
+        session_tx.is_model_loaded = self.is_model_loaded
+        session_tx.custom_glossary = self.custom_glossary
+        return session_tx
+
+    def finish_in_background(
+        self,
+        audio_meta: Optional[Dict[str, Any]] = None,
+        on_complete: Optional[Callable[[Dict[str, Any]], None]] = None
+    ) -> threading.Thread:
+        """
+        Finaliza en segundo plano todo el audio pendiente de esta sesión sin bloquear la UI
+        ni impedir iniciar una nueva reunión. Al terminar consolida .md/.txt/.json y llama a on_complete.
+        """
+        def _bg_finalize():
+            try:
+                self.flush_and_stop(timeout=3600.0)
+                result: Dict[str, Any] = {}
+                if self.logger is not None:
+                    result = self.logger.finalize_transcription(
+                        audio_metadata=audio_meta,
+                        deduplicate_echoes=True
+                    )
+                result["audio_meta"] = audio_meta or {}
+                result["duration_formatted"] = (audio_meta or {}).get("duration_formatted", "")
+                result["transcript_manager"] = self.logger
+                if on_complete:
+                    on_complete(result)
+            except Exception as e:
+                _log.exception("Error finalizando transcripción en segundo plano: %s", e)
+                if on_complete:
+                    on_complete({
+                        "error": str(e),
+                        "audio_meta": audio_meta or {},
+                        "transcript_manager": self.logger
+                    })
+
+        t = threading.Thread(target=_bg_finalize, daemon=True)
+        t.start()
+        return t
+
     def reset_session(self):
         """Reinicia el diarizador, contexto y abre una nueva sesión de archivo."""
         self.diarizer.reset()
@@ -362,18 +459,28 @@ class LiveMeetingTranscriber:
             return self.logger.new_session()
         return None
 
-    def _enqueue_segment(self, full_audio: np.ndarray, src: str, pause_time: float, t_start: float, t_end: float):
+    def _enqueue_segment(
+        self,
+        full_audio: np.ndarray,
+        src: str,
+        pause_time: float,
+        t_start: float,
+        t_end: float,
+        gap_since_prev: float = 0.0
+    ):
         if self._transcribe_queue.full():
             try:
                 self._transcribe_queue.get_nowait()
+                _log.warning("_transcribe_queue llena: descartando segmento antiguo (fuente=%s)", src)
             except queue.Empty:
                 pass
-        self._transcribe_queue.put((full_audio, src, pause_time, t_start, t_end))
+        self._transcribe_queue.put((full_audio, src, pause_time, t_start, t_end, gap_since_prev))
 
     def _process_audio_loop(self):
         """
         Segmentador continuo por canal independiente impulsado por Silero VAD neuronal:
-        Mantiene buffers aislados para 'pc' y 'mic' con pre-roll de 200ms y ganancia adaptativa.
+        Mantiene buffers aislados para 'pc' y 'mic' con pre-roll de 200ms, protección anti-bleed
+        y ganancia adaptativa.
         """
         channels: Dict[str, Dict[str, Any]] = {
             "pc": {
@@ -383,7 +490,9 @@ class LiveMeetingTranscriber:
                 "silence_dur": 0.0,
                 "total_sec": 0.0,
                 "start_sec": 0.0,
-                "peak_est": 0.05
+                "prev_end_sec": 0.0,
+                "peak_est": 0.05,
+                "speech_streak": 0
             },
             "mic": {
                 "buffer": [],
@@ -392,9 +501,12 @@ class LiveMeetingTranscriber:
                 "silence_dur": 0.0,
                 "total_sec": 0.0,
                 "start_sec": 0.0,
-                "peak_est": 0.05
+                "prev_end_sec": 0.0,
+                "peak_est": 0.05,
+                "speech_streak": 0
             }
         }
+        last_pc_rms = 0.0
 
         while self.is_running or (self._drain_on_stop and not self.audio_queue.empty()):
             preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["ultra_fast"])
@@ -426,11 +538,34 @@ class LiveMeetingTranscriber:
             rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) > 0 else 0.0
 
             speech_prob = self._get_neural_speech_prob(chunk, st["peak_est"])
-            if self.whisper_model is not None and self.is_model_loaded:
-                is_speech = (speech_prob >= 0.42)
+
+            if src == "pc":
+                last_pc_rms = max(rms, last_pc_rms * 0.80)
+                if self.whisper_model is not None and self.is_model_loaded:
+                    is_speech = (speech_prob >= 0.42)
+                else:
+                    # Permite pruebas unitarias sintéticas (tonos puros) sin modelo Whisper cargado
+                    is_speech = (speech_prob >= 0.42) or (rms >= silence_threshold)
             else:
-                # Permite pruebas unitarias sintéticas (tonos puros) sin modelo Whisper cargado
-                is_speech = (speech_prob >= 0.42) or (rms >= silence_threshold)
+                # Protección reforzada contra falsos positivos y bleed de altavoces en micrófono
+                mic_vad_threshold = 0.72 if (last_pc_rms > 0.025 and rms < last_pc_rms * 0.45) else 0.42
+                last_pc_rms *= 0.85
+
+                if self.whisper_model is not None and self.is_model_loaded:
+                    raw_speech = (rms >= 0.002) and (speech_prob >= mic_vad_threshold)
+                else:
+                    raw_speech = (rms >= 0.002) and ((speech_prob >= mic_vad_threshold) or (rms >= silence_threshold))
+
+                if raw_speech:
+                    st["speech_streak"] += 1
+                else:
+                    st["speech_streak"] = 0
+
+                if st["buffer"]:
+                    is_speech = raw_speech
+                else:
+                    # Exige al menos 2 chunks consecutivos con voz antes de activar habla en mic
+                    is_speech = raw_speech and (st["speech_streak"] >= 2)
 
             if is_speech:
                 if not st["buffer"]:
@@ -450,6 +585,7 @@ class LiveMeetingTranscriber:
                         st["buffer"].clear()
                         st["speech_dur"] = 0.0
                         st["silence_dur"] = 0.0
+                        st["speech_streak"] = 0
                 else:
                     st["pre_roll"].append(chunk)
 
@@ -466,6 +602,11 @@ class LiveMeetingTranscriber:
                 raw_buffer = np.concatenate(st["buffer"])
                 pause_time = st["silence_dur"]
                 t_start = st["start_sec"]
+                gap_since_prev = (
+                    max(0.0, t_start - st["prev_end_sec"])
+                    if st["prev_end_sec"] > 0.0
+                    else pause_time
+                )
 
                 if cut_by_max and len(raw_buffer) > int(2.0 * self.sample_rate):
                     cut_idx = self._find_best_valley_cut(raw_buffer, self.sample_rate, search_back_sec=2.0)
@@ -491,13 +632,27 @@ class LiveMeetingTranscriber:
                     st["speech_dur"] = 0.0
                     st["silence_dur"] = 0.0
 
-                self._enqueue_segment(full_audio, src, pause_time, t_start, t_end)
+                st["prev_end_sec"] = t_end
+                self._enqueue_segment(full_audio, src, pause_time, t_start, t_end, gap_since_prev)
 
         # Vaciar cola restante si existe habla residual al detener la sesión
         for src, st in channels.items():
             if st["buffer"] and st["speech_dur"] >= 0.45:
                 full_audio = np.concatenate(st["buffer"])
-                self._enqueue_segment(full_audio, src, st["silence_dur"], st["start_sec"], st["total_sec"])
+                gap_since_prev = (
+                    max(0.0, st["start_sec"] - st["prev_end_sec"])
+                    if st["prev_end_sec"] > 0.0
+                    else st["silence_dur"]
+                )
+                st["prev_end_sec"] = st["total_sec"]
+                self._enqueue_segment(
+                    full_audio,
+                    src,
+                    st["silence_dur"],
+                    st["start_sec"],
+                    st["total_sec"],
+                    gap_since_prev
+                )
                 st["buffer"].clear()
                 st["speech_dur"] = 0.0
 
@@ -515,13 +670,16 @@ class LiveMeetingTranscriber:
             if not self.whisper_model or not self.is_model_loaded:
                 continue
 
-            if len(item) == 5:
+            if len(item) >= 6:
+                audio, source_type, pause_time, t_start, t_end, gap_since_prev = item[:6]
+            elif len(item) == 5:
                 audio, source_type, pause_time, t_start, t_end = item
+                gap_since_prev = pause_time
             else:
                 audio, source_type, pause_time = item[:3]
-                t_start, t_end = 0.0, 0.0
+                t_start, t_end, gap_since_prev = 0.0, 0.0, pause_time
 
-            self._transcribe_chunk(audio, source_type, pause_time, t_start, t_end)
+            self._transcribe_chunk(audio, source_type, pause_time, t_start, t_end, gap_since_prev)
 
     def _transcribe_chunk(
         self,
@@ -529,40 +687,120 @@ class LiveMeetingTranscriber:
         source_type: str,
         pause_duration: float,
         t_start: float = 0.0,
-        t_end: float = 0.0
+        t_end: float = 0.0,
+        gap_since_prev: Optional[float] = None
     ):
         try:
             # 1. Acondicionamiento acústico y AGC antes de inferencia y diarización
-            conditioned_audio = self._condition_and_normalize_audio(audio)
+            conditioned_audio = self._condition_and_normalize_audio(audio, source=source_type)
+
+            preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["high_accuracy"])
+            use_seg_ts = bool(preset.get("use_segment_timestamps", False))
+            beam_size = int(preset.get("beam_size", 2))
+            best_of = int(preset.get("best_of", 2))
+            use_vad_filter = bool(preset.get("vad_filter", False))
+
+            target_lang = None if self.language == "auto" else self.language
+            src_key = "mic" if source_type == "mic" else "pc"
+            prev_ctx = self._last_context.get(src_key, "")[-160:]
+            prompt_ctx = self._build_initial_prompt(prev_ctx)
+
+            with self._model_lock:
+                segments_iter, info = self.whisper_model.transcribe(
+                    conditioned_audio,
+                    beam_size=beam_size,
+                    best_of=best_of,
+                    language=target_lang,
+                    initial_prompt=prompt_ctx,
+                    condition_on_previous_text=use_seg_ts,
+                    without_timestamps=not use_seg_ts,
+                    temperature=0.0,
+                    repetition_penalty=1.14 if use_seg_ts else 1.16,
+                    no_repeat_ngram_size=3,
+                    log_prob_threshold=-1.0,
+                    compression_ratio_threshold=2.0,
+                    no_speech_threshold=0.6,
+                    vad_filter=use_vad_filter
+                )
+                segments = list(segments_iter)
+
+            if use_seg_ts:
+                # Modo Alta Precisión en Paralelo: emitir cada sub-segmento con timestamp y diarización propios
+                prev_sub_end = 0.0
+                for seg in segments:
+                    t = seg.text.strip()
+                    if not t:
+                        continue
+                    comp_ratio = getattr(seg, "compression_ratio", 1.0)
+                    no_speech = getattr(seg, "no_speech_prob", 0.0)
+                    avg_lp = getattr(seg, "avg_logprob", -0.5)
+
+                    if comp_ratio > 2.0 or no_speech > 0.75:
+                        continue
+                    word_count = len(re.findall(r"\w+", t))
+                    if word_count <= 3 and (no_speech > 0.55 or avg_lp < -0.95):
+                        continue
+                    if _is_repetitive_hallucination(t):
+                        continue
+                    if t.lower() == self._last_emitted_text.get(src_key, "").lower():
+                        continue
+
+                    rel_s = max(0.0, float(getattr(seg, "start", 0.0)))
+                    rel_e = max(rel_s, float(getattr(seg, "end", rel_s)))
+                    seg_start = t_start + rel_s
+                    seg_end = min(t_end, t_start + rel_e) if t_end > t_start else (t_start + rel_e)
+                    if seg_end < seg_start:
+                        seg_end = seg_start
+
+                    if source_type == "pc":
+                        s_idx = int(rel_s * self.sample_rate)
+                        e_idx = min(len(conditioned_audio), int(rel_e * self.sample_rate))
+                        seg_audio = conditioned_audio[s_idx:e_idx] if e_idx > s_idx else conditioned_audio
+                        sub_gap = max(0.0, rel_s - prev_sub_end) if prev_sub_end > 0.0 else (gap_since_prev or pause_duration)
+                        speaker = self.diarizer.identify_speaker(
+                            seg_audio,
+                            source_type="pc",
+                            sample_rate=self.sample_rate,
+                            pause_duration=sub_gap,
+                            gap_since_prev=sub_gap
+                        )
+                    else:
+                        speaker = self.diarizer.identify_speaker(
+                            conditioned_audio,
+                            source_type="mic",
+                            sample_rate=self.sample_rate,
+                            pause_duration=pause_duration,
+                            gap_since_prev=gap_since_prev
+                        )
+
+                    prev_sub_end = rel_e
+                    self._last_emitted_text[src_key] = t
+                    if avg_lp > -0.85 and no_speech < 0.45:
+                        self._last_context[src_key] = (self._last_context.get(src_key, "") + " " + t).strip()[-240:]
+
+                    timestamp_str = datetime.now().strftime("%H:%M:%S")
+                    if self.logger:
+                        self.logger.log_entry(
+                            timestamp_str=timestamp_str,
+                            speaker=speaker,
+                            text=t,
+                            start_sec=seg_start,
+                            end_sec=seg_end,
+                            source_type=source_type
+                        )
+                    if self.on_transcript_ready:
+                        try:
+                            self.on_transcript_ready(timestamp_str, speaker, t, source_type, seg_start, seg_end)
+                        except TypeError:
+                            self.on_transcript_ready(timestamp_str, speaker, t, source_type)
+                return
 
             speaker = self.diarizer.identify_speaker(
                 conditioned_audio,
                 source_type=source_type,
                 sample_rate=self.sample_rate,
-                pause_duration=pause_duration
-            )
-
-            target_lang = None if self.language == "auto" else self.language
-            src_key = "mic" if source_type == "mic" else "pc"
-            prev_ctx = self._last_context.get(src_key, "")[-140:]
-            base_glossary = _TECH_PROMPT_EN if self.language == "en" else _TECH_PROMPT_ES
-            prompt_ctx = f"{base_glossary} {prev_ctx}".strip()
-
-            segments, info = self.whisper_model.transcribe(
-                conditioned_audio,
-                beam_size=2,
-                best_of=2,
-                language=target_lang,
-                initial_prompt=prompt_ctx,
-                condition_on_previous_text=False,
-                without_timestamps=True,
-                temperature=0.0,
-                repetition_penalty=1.16,
-                no_repeat_ngram_size=3,
-                log_prob_threshold=-1.0,
-                compression_ratio_threshold=2.0,
-                no_speech_threshold=0.6,
-                vad_filter=False
+                pause_duration=pause_duration,
+                gap_since_prev=gap_since_prev
             )
 
             text_list = []
@@ -572,20 +810,30 @@ class LiveMeetingTranscriber:
                 t = seg.text.strip()
                 if not t:
                     continue
-                if getattr(seg, "compression_ratio", 1.0) > 2.0:
+                comp_ratio = getattr(seg, "compression_ratio", 1.0)
+                no_speech = getattr(seg, "no_speech_prob", 0.0)
+                avg_lp = getattr(seg, "avg_logprob", -0.5)
+
+                if comp_ratio > 2.0:
                     continue
-                if getattr(seg, "no_speech_prob", 0.0) > 0.75:
+                if no_speech > 0.75:
                     continue
+
+                # Filtro endurecido contra alucinaciones en segmentos muy cortos (<= 3 palabras)
+                word_count = len(re.findall(r"\w+", t))
+                if word_count <= 3 and (no_speech > 0.55 or avg_lp < -0.95):
+                    continue
+
                 if _is_repetitive_hallucination(t):
                     continue
                 text_list.append(t)
-                logprobs.append(getattr(seg, "avg_logprob", -0.5))
-                no_speech_probs.append(getattr(seg, "no_speech_prob", 0.1))
+                logprobs.append(avg_lp)
+                no_speech_probs.append(no_speech)
 
             if not text_list:
                 return
 
-            full_text = _refine_technical_text(" ".join(text_list).strip(), self.language)
+            full_text = " ".join(text_list).strip()
             if _is_repetitive_hallucination(full_text):
                 return
             if full_text.lower() == self._last_emitted_text.get(src_key, "").lower():
@@ -615,5 +863,221 @@ class LiveMeetingTranscriber:
                 except TypeError:
                     self.on_transcript_ready(timestamp_str, speaker, full_text, source_type)
 
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("Error en _transcribe_chunk (fuente=%s): %s", source_type, e)
+
+    # =========================================================================
+    # FASE 2: REFINAMIENTO POST-REUNIÓN DE ARCHIVO WAV (ALTA PRECISIÓN)
+    # =========================================================================
+    @staticmethod
+    def _format_range_timestamp(start_sec: float, end_sec: float) -> str:
+        s_int = max(0, int(start_sec))
+        e_int = max(s_int, int(end_sec))
+        return f"[{s_int // 60:02d}:{s_int % 60:02d} ➔ {e_int // 60:02d}:{e_int % 60:02d}]"
+
+    def retranscribe_wav_file(
+        self,
+        wav_path: str,
+        model_size: Optional[str] = None,
+        progress_callback: Optional[Callable[[int, str], None]] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Re-transcribe un archivo WAV completo con mayor precisión (beam_size=5, vad_filter=True,
+        contexto continuo):
+        - Si el WAV es estéreo (2 canales): separa L = pc (diarizado Participante 1..N) y R = mic (user_label).
+        - Si el WAV es mono (1 canal): procesa el canal único como 'pc'.
+        - Deduplica posibles ecos entre mic y pc (±1.5s y similitud > 0.72).
+        """
+        def _report(pct: int, msg: str):
+            if progress_callback:
+                try:
+                    progress_callback(pct, msg)
+                except Exception as e:
+                    _log.warning("Error en progress_callback: %s", e)
+
+        if not wav_path or not os.path.exists(wav_path):
+            raise FileNotFoundError(f"No se encontró el archivo WAV: {wav_path}")
+
+        _report(5, "Leyendo archivo de audio WAV...")
+        with wave.open(wav_path, "rb") as wf:
+            n_channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            file_sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw_bytes = wf.readframes(n_frames)
+
+        if n_frames == 0 or not raw_bytes:
+            _report(100, "El archivo de audio está vacío.")
+            return []
+
+        if sample_width == 2:
+            samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 4:
+            samples = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+        def _to_16k(arr: np.ndarray) -> np.ndarray:
+            if file_sr == 16000 or len(arr) == 0:
+                return arr.astype(np.float32)
+            gcd = int(np.gcd(file_sr, 16000))
+            return scipy_signal.resample_poly(arr, 16000 // gcd, file_sr // gcd).astype(np.float32)
+
+        if n_channels >= 2:
+            framed = samples.reshape(-1, n_channels)
+            pc_audio = _to_16k(framed[:, 0])
+            mic_audio: Optional[np.ndarray] = _to_16k(framed[:, 1])
+        else:
+            pc_audio = _to_16k(samples)
+            mic_audio = None
+
+        target_model = model_size or self.model_size
+        use_existing = (
+            self.whisper_model is not None
+            and self.is_model_loaded
+            and target_model == self.model_size
+        )
+
+        _report(15, f"Preparando modelo Whisper '{target_model}'...")
+        if use_existing:
+            model = self.whisper_model
+        else:
+            try:
+                model = WhisperModel(
+                    target_model,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=4,
+                    num_workers=1,
+                    local_files_only=True
+                )
+            except Exception:
+                model = WhisperModel(
+                    target_model,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=4,
+                    num_workers=1,
+                    local_files_only=False
+                )
+
+        target_lang = None if self.language == "auto" else self.language
+        initial_prompt = self._build_initial_prompt()
+        base_clock = datetime.fromtimestamp(os.path.getmtime(wav_path))
+        total_dur_sec = len(pc_audio) / 16000.0
+        session_start_clock = base_clock - timedelta(seconds=total_dur_sec)
+
+        pc_entries: List[Dict[str, Any]] = []
+        mic_entries: List[Dict[str, Any]] = []
+
+        def _transcribe_channel(
+            chan_audio: np.ndarray,
+            source_tag: str,
+            pct_start: int,
+            pct_end: int
+        ) -> List[Dict[str, Any]]:
+            if chan_audio is None or len(chan_audio) < 1600:
+                return []
+            if float(np.sqrt(np.mean(chan_audio ** 2))) < 0.0008:
+                return []
+
+            conditioned = self._condition_and_normalize_audio(chan_audio, source=source_tag)
+            diarizer = AcousticSpeakerDiarizer(user_label=self.user_label) if source_tag == "pc" else None
+
+            _report(pct_start, f"Transcribiendo canal {'PC' if source_tag == 'pc' else 'Micrófono'}...")
+            segments, _ = model.transcribe(
+                conditioned,
+                beam_size=5,
+                language=target_lang,
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=True,
+                vad_filter=True,
+                temperature=0.0,
+                repetition_penalty=1.12,
+                no_repeat_ngram_size=3,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.0,
+                no_speech_threshold=0.6
+            )
+
+            results: List[Dict[str, Any]] = []
+            prev_end = 0.0
+            chan_dur = max(1.0, len(conditioned) / 16000.0)
+
+            for seg in segments:
+                txt = seg.text.strip()
+                if not txt:
+                    continue
+                comp_ratio = getattr(seg, "compression_ratio", 1.0)
+                no_speech = getattr(seg, "no_speech_prob", 0.0)
+                avg_lp = getattr(seg, "avg_logprob", -0.5)
+                if comp_ratio > 2.0 or no_speech > 0.75:
+                    continue
+                if len(re.findall(r"\w+", txt)) <= 3 and (no_speech > 0.55 or avg_lp < -0.95):
+                    continue
+                if _is_repetitive_hallucination(txt):
+                    continue
+
+                s_sec = max(0.0, float(getattr(seg, "start", 0.0)))
+                e_sec = max(s_sec, float(getattr(seg, "end", s_sec)))
+
+                if source_tag == "pc" and diarizer is not None:
+                    s_idx = int(s_sec * 16000)
+                    e_idx = min(len(conditioned), int(e_sec * 16000))
+                    seg_audio = conditioned[s_idx:e_idx]
+                    gap = max(0.0, s_sec - prev_end) if prev_end > 0.0 else 0.0
+                    speaker = diarizer.identify_speaker(
+                        seg_audio,
+                        source_type="pc",
+                        sample_rate=16000,
+                        pause_duration=gap,
+                        gap_since_prev=gap
+                    )
+                else:
+                    speaker = self.user_label
+
+                prev_end = e_sec
+                seg_clock = (session_start_clock + timedelta(seconds=s_sec)).strftime("%H:%M:%S")
+                results.append({
+                    "timestamp": self._format_range_timestamp(s_sec, e_sec),
+                    "start_sec": round(s_sec, 2),
+                    "end_sec": round(e_sec, 2),
+                    "speaker": speaker,
+                    "source": source_tag,
+                    "text": txt,
+                    "clock_time": seg_clock
+                })
+
+                frac = min(1.0, e_sec / chan_dur)
+                cur_pct = int(pct_start + frac * (pct_end - pct_start))
+                _report(cur_pct, f"Transcribiendo {'PC' if source_tag == 'pc' else 'Micrófono'} ({int(frac * 100)}%)...")
+
+            return results
+
+        if mic_audio is not None:
+            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 60)
+            mic_entries = _transcribe_channel(mic_audio, "mic", 60, 88)
+        else:
+            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 88)
+
+        _report(92, "Deduplicando ecos y ordenando línea temporal...")
+        filtered_mic: List[Dict[str, Any]] = []
+        for m_seg in mic_entries:
+            m_start = m_seg["start_sec"]
+            m_end = m_seg["end_sec"]
+            m_txt = m_seg["text"].lower()
+            is_echo = False
+            for p_seg in pc_entries:
+                if m_start <= p_seg["end_sec"] + 1.5 and m_end >= p_seg["start_sec"] - 1.5:
+                    sim = difflib.SequenceMatcher(None, m_txt, p_seg["text"].lower()).ratio()
+                    if sim > 0.72:
+                        is_echo = True
+                        break
+            if not is_echo:
+                filtered_mic.append(m_seg)
+
+        combined = pc_entries + filtered_mic
+        combined.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
+
+        _report(100, f"Transcripción refinada completada ({len(combined)} segmentos).")
+        return combined

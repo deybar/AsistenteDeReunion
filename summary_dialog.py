@@ -91,7 +91,7 @@ class MeetingSummaryDialog(QDialog):
         self.btn_copy.clicked.connect(self._copy_to_clipboard)
         bottom_layout.addWidget(self.btn_copy)
 
-        self.btn_open = QPushButton("📄 Abrir Archivo .txt", self)
+        self.btn_open = QPushButton("📄 Abrir Minuta (.md)", self)
         self.btn_open.clicked.connect(self._open_file)
         bottom_layout.addWidget(self.btn_open)
 

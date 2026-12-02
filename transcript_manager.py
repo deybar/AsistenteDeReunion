@@ -5,17 +5,24 @@ sincroniza con el archivo de audio maestro .wav y anexa la minuta ejecutiva estr
 """
 
 import os
-import sys
 import time
 import json
+import difflib
 import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from meeting_agent import MeetingInsightsAgent
 
+
 class TranscriptManager:
-    def __init__(self, base_dir: str = "reuniones"):
-        self.base_dir = os.path.abspath(base_dir)
+    def __init__(
+        self,
+        base_dir: str = "reuniones",
+        auto_create_session: bool = True,
+        save_dir: Optional[str] = None
+    ):
+        effective_dir = save_dir if save_dir is not None else base_dir
+        self.base_dir = os.path.abspath(effective_dir)
         self.current_filepath: Optional[str] = None
         self.current_md_path: Optional[str] = None
         self.current_json_path: Optional[str] = None
@@ -30,10 +37,12 @@ class TranscriptManager:
         self.entries: List[Dict[str, Any]] = []
         self._last_speaker: Optional[str] = None
         self._last_time: float = 0.0
-        self._is_finalized = False
+        self._is_finalized: bool = False
+        self._last_report: Optional[Dict[str, Any]] = None
 
         self._ensure_dir()
-        self._init_session_files()
+        if auto_create_session:
+            self._init_session_files()
 
     def _ensure_dir(self):
         if not os.path.exists(self.base_dir):
@@ -53,10 +62,40 @@ class TranscriptManager:
             return f"{h:02d}:{m:02d}:{s:02d}"
         return f"{m:02d}:{s:02d}"
 
+    def _build_md_header(self, status: str = "en_grabacion") -> str:
+        return (
+            f"---\n"
+            f"session_id: \"{self.session_id}\"\n"
+            f"date: \"{self.start_iso_time}\"\n"
+            f"audio_file: \"{self.session_id}.wav\"\n"
+            f"timeline_file: \"{self.session_id}.json\"\n"
+            f"type: \"reunion_transcripcion_local\"\n"
+            f"status: \"{status}\"\n"
+            f"---\n\n"
+            f"# 🎙️ Transcripción y Minuta de Reunión Local\n\n"
+            f"> **Inicio de sesión:** `{self.start_iso_time}`  \n"
+            f"> **Audio sincronizado:** `{self.session_id}.wav`  \n"
+            f"> **Privacidad:** `100% Offline / Local en PC (Sin Nube)`\n\n"
+            f"---\n\n"
+            f"## 💬 Registro de Diálogo en Tiempo Real\n\n"
+        )
+
+    def _build_txt_header(self) -> str:
+        sep = "=" * 76
+        return (
+            f"{sep}\n"
+            f"   ASISTENTE DE REUNIÓN LOCAL - TRANSCRIPCIÓN Y NOTAS CONFIDENCIALES\n"
+            f"   Inicio de sesión: {self.start_iso_time}\n"
+            f"   Archivo de Audio: {self.session_id}.wav\n"
+            f"   Modo: 100% Offline / Privado (Local en PC)\n"
+            f"{sep}\n\n"
+        )
+
     def _init_session_files(self):
         self._ensure_dir()
         self.entries.clear()
         self._is_finalized = False
+        self._last_report = None
         self._last_speaker = None
         self._last_time = 0.0
 
@@ -72,43 +111,86 @@ class TranscriptManager:
         self.current_filepath = self.current_md_path  # Formato principal
 
         # 1. Encabezado Markdown con Frontmatter YAML estructurado
-        md_header = (
-            f"---\n"
-            f"session_id: \"{self.session_id}\"\n"
-            f"date: \"{self.start_iso_time}\"\n"
-            f"audio_file: \"{self.session_id}.wav\"\n"
-            f"timeline_file: \"{self.session_id}.json\"\n"
-            f"type: \"reunion_transcripcion_local\"\n"
-            f"status: \"en_grabacion\"\n"
-            f"---\n\n"
-            f"# 🎙️ Transcripción y Minuta de Reunión Local\n\n"
-            f"> **Inicio de sesión:** `{self.start_iso_time}`  \n"
-            f"> **Audio sincronizado:** `{self.session_id}.wav`  \n"
-            f"> **Privacidad:** `100% Offline / Local en PC (Sin Nube)`\n\n"
-            f"---\n\n"
-            f"## 💬 Registro de Diálogo en Tiempo Real\n\n"
-        )
         try:
             with open(self.current_md_path, "w", encoding="utf-8") as f:
-                f.write(md_header)
+                f.write(self._build_md_header())
         except Exception as e:
             print(f"[ERROR] Al inicializar archivo .md de reunión: {e}")
 
         # 2. Encabezado legacy .txt
-        sep = "=" * 76
-        txt_header = (
-            f"{sep}\n"
-            f"   ASISTENTE DE REUNIÓN LOCAL - TRANSCRIPCIÓN Y NOTAS CONFIDENCIALES\n"
-            f"   Inicio de sesión: {self.start_iso_time}\n"
-            f"   Archivo de Audio: {self.session_id}.wav\n"
-            f"   Modo: 100% Offline / Privado (Local en PC)\n"
-            f"{sep}\n\n"
-        )
         try:
             with open(self.current_txt_path, "w", encoding="utf-8") as f:
-                f.write(txt_header)
+                f.write(self._build_txt_header())
         except Exception as e:
             print(f"[ERROR] Al inicializar archivo .txt de reunión: {e}")
+
+    def has_active_session(self) -> bool:
+        """Indica si ya se inicializó una sesión activa en disco."""
+        with self._lock:
+            return bool(self.session_id and self.current_md_path)
+
+    def start_new_session(self) -> str:
+        """Crea una nueva sesión limpia (.md, .txt, rutas .wav/.json) y reinicia el estado."""
+        with self._lock:
+            self._init_session_files()
+            return self.current_md_path
+
+    def new_session(self) -> str:
+        """Alias compatible con sesiones anteriores; inicia una nueva reunión limpia."""
+        return self.start_new_session()
+
+    def _format_entries_for_files(self) -> Tuple[str, str]:
+        """Genera el cuerpo completo en formato Markdown y TXT a partir de self.entries."""
+        md_parts: List[str] = []
+        txt_parts: List[str] = []
+        for entry in self.entries:
+            time_range_str = entry.get("time_range", "00:00 ➔ 00:00")
+            clock_time = entry.get("clock_time", "")
+            speaker = entry.get("speaker", "Participante")
+            source_type = entry.get("source", "pc")
+            clean_text = entry.get("text", "").strip()
+            if not clean_text:
+                continue
+            speaker_icon = "🎙️" if source_type == "mic" else "🔊"
+            md_parts.append(f"> **[{time_range_str}] {speaker_icon} {speaker}:**  \n> {clean_text}\n>\n")
+            txt_parts.append(f"[{time_range_str}] [{clock_time}] [{speaker}]\n{clean_text}\n\n")
+        return "".join(md_parts), "".join(txt_parts)
+
+    def _write_json_unlocked(
+        self,
+        audio_metadata: Optional[Dict[str, Any]] = None,
+        report: Optional[Dict[str, Any]] = None
+    ):
+        if not self.current_json_path:
+            return
+        duration_sec = audio_metadata.get("duration_seconds", 0.0) if audio_metadata else 0.0
+        duration_fmt = audio_metadata.get("duration_formatted", "00:00:00") if audio_metadata else "00:00:00"
+        distinct_speakers = sorted(list(set(e["speaker"] for e in self.entries if e.get("speaker"))))
+        json_payload = {
+            "session_id": self.session_id,
+            "title": "Sesión de Trabajo y Reunión Local",
+            "date": self.start_iso_time,
+            "audio_file": os.path.basename(self.current_wav_path) if self.current_wav_path else "",
+            "markdown_file": os.path.basename(self.current_md_path) if self.current_md_path else "",
+            "duration_seconds": duration_sec,
+            "duration_formatted": duration_fmt,
+            "speakers": distinct_speakers,
+            "total_segments": len(self.entries),
+            "segments": self.entries,
+            "summary": report if report is not None else self._last_report
+        }
+        try:
+            with open(self.current_json_path, "w", encoding="utf-8") as f:
+                json.dump(json_payload, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[ERROR] Al guardar archivo JSON sincronizado: {e}")
+
+    def save_json(self, audio_metadata: Optional[Dict[str, Any]] = None):
+        """Guarda el estado actual de la transcripción en el archivo .json de la sesión."""
+        with self._lock:
+            if not self.current_json_path:
+                return
+            self._write_json_unlocked(audio_metadata=audio_metadata)
 
     def log_entry(
         self,
@@ -129,6 +211,9 @@ class TranscriptManager:
         clean_text = text.strip()
 
         with self._lock:
+            if not self.current_md_path or not os.path.exists(self.current_md_path):
+                self._init_session_files()
+
             start_fmt = self.format_offset(start_sec)
             end_fmt = self.format_offset(end_sec)
             time_range_str = f"{start_fmt} ➔ {end_fmt}"
@@ -138,8 +223,11 @@ class TranscriptManager:
                 "id": len(self.entries) + 1,
                 "start": round(start_sec, 2),
                 "end": round(end_sec, 2),
+                "start_sec": round(start_sec, 2),
+                "end_sec": round(end_sec, 2),
                 "time_range": time_range_str,
                 "clock_time": timestamp_str,
+                "timestamp": timestamp_str,
                 "speaker": speaker,
                 "source": source_type,
                 "text": clean_text
@@ -161,9 +249,6 @@ class TranscriptManager:
 
             self._last_time = now
 
-            if not self.current_md_path or not os.path.exists(self.current_md_path):
-                self._init_session_files()
-
             # Escribir en Markdown (.md)
             try:
                 with open(self.current_md_path, "a", encoding="utf-8") as f:
@@ -180,18 +265,164 @@ class TranscriptManager:
             except Exception as e:
                 print(f"[ERROR] Al escribir en archivo TXT de reunión: {e}")
 
+    def replace_entries(self, new_entries: List[Dict[str, Any]]):
+        """
+        Reemplaza todas las entradas de la sesión (ej. tras refinamiento post-reunión)
+        y reescribe limpiamente los archivos .md, .txt y .json.
+        """
+        with self._lock:
+            if not self.current_md_path:
+                self._init_session_files()
+
+            normalized: List[Dict[str, Any]] = []
+            default_clock = datetime.now().strftime("%H:%M:%S")
+            for item in (new_entries or []):
+                text = (item.get("text") or "").strip()
+                if not text:
+                    continue
+                start_sec = float(item.get("start_sec", item.get("start", 0.0)) or 0.0)
+                end_sec = float(item.get("end_sec", item.get("end", 0.0)) or 0.0)
+                start_fmt = self.format_offset(start_sec)
+                end_fmt = self.format_offset(end_sec)
+                time_range_str = item.get("time_range") or f"{start_fmt} ➔ {end_fmt}"
+                clock_time = item.get("clock_time") or item.get("timestamp") or default_clock
+                speaker = item.get("speaker") or "Participante"
+                source = item.get("source") or ("mic" if "Tú" in speaker else "pc")
+
+                normalized.append({
+                    "id": len(normalized) + 1,
+                    "start": round(start_sec, 2),
+                    "end": round(end_sec, 2),
+                    "start_sec": round(start_sec, 2),
+                    "end_sec": round(end_sec, 2),
+                    "time_range": time_range_str,
+                    "clock_time": clock_time,
+                    "timestamp": clock_time,
+                    "speaker": speaker,
+                    "source": source,
+                    "text": text
+                })
+
+            self.entries = normalized
+            self._is_finalized = False
+            self._last_report = None
+            self._last_speaker = normalized[-1]["speaker"] if normalized else None
+            self._last_time = time.time()
+
+            md_body, txt_body = self._format_entries_for_files()
+
+            try:
+                with open(self.current_md_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_md_header(status="refinado"))
+                    f.write(md_body)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al reescribir archivo Markdown refinado: {e}")
+
+            try:
+                with open(self.current_txt_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_txt_header())
+                    f.write(txt_body)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al reescribir archivo TXT refinado: {e}")
+
+            self._write_json_unlocked()
+
+    def finalize_transcription(
+        self,
+        audio_metadata: Optional[Dict[str, Any]] = None,
+        deduplicate_echoes: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Consolida la transcripción en paralelo al terminar todo el audio pendiente:
+        - Deduplica posibles ecos entre micrófono y PC (±1.5s y similitud > 0.72).
+        - Ordena cronológicamente todos los segmentos por start_sec.
+        - Reescribe .md (status='completado'), .txt y .json con metadatos del audio.
+        """
+        with self._lock:
+            if not self.current_md_path:
+                return {"total_segments": 0}
+
+            raw_entries = list(self.entries)
+            if deduplicate_echoes and raw_entries:
+                pc_entries = [e for e in raw_entries if e.get("source") != "mic"]
+                mic_entries = [e for e in raw_entries if e.get("source") == "mic"]
+                filtered_mic: List[Dict[str, Any]] = []
+                for m_seg in mic_entries:
+                    m_start = float(m_seg.get("start_sec", m_seg.get("start", 0.0)) or 0.0)
+                    m_end = float(m_seg.get("end_sec", m_seg.get("end", m_start)) or m_start)
+                    m_txt = (m_seg.get("text") or "").lower()
+                    is_echo = False
+                    for p_seg in pc_entries:
+                        p_start = float(p_seg.get("start_sec", p_seg.get("start", 0.0)) or 0.0)
+                        p_end = float(p_seg.get("end_sec", p_seg.get("end", p_start)) or p_start)
+                        if m_start <= p_end + 1.5 and m_end >= p_start - 1.5:
+                            sim = difflib.SequenceMatcher(None, m_txt, (p_seg.get("text") or "").lower()).ratio()
+                            if sim > 0.72:
+                                is_echo = True
+                                break
+                    if not is_echo:
+                        filtered_mic.append(m_seg)
+                consolidated = pc_entries + filtered_mic
+            else:
+                consolidated = raw_entries
+
+            consolidated.sort(
+                key=lambda item: (
+                    float(item.get("start_sec", item.get("start", 0.0)) or 0.0),
+                    float(item.get("end_sec", item.get("end", 0.0)) or 0.0),
+                )
+            )
+            for idx, item in enumerate(consolidated, start=1):
+                item["id"] = idx
+
+            self.entries = consolidated
+            md_body, txt_body = self._format_entries_for_files()
+
+            try:
+                with open(self.current_md_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_md_header(status="completado"))
+                    f.write(md_body)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al consolidar archivo Markdown: {e}")
+
+            try:
+                with open(self.current_txt_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_txt_header())
+                    f.write(txt_body)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al consolidar archivo TXT: {e}")
+
+            self._write_json_unlocked(audio_metadata=audio_metadata)
+            return {
+                "session_id": self.session_id,
+                "md_path": self.current_md_path,
+                "txt_path": self.current_txt_path,
+                "json_path": self.current_json_path,
+                "wav_path": self.current_wav_path,
+                "total_segments": len(self.entries),
+            }
+
     def finalize_meeting(
         self,
         agent: MeetingInsightsAgent,
-        audio_metadata: Optional[Dict[str, Any]] = None
+        audio_metadata: Optional[Dict[str, Any]] = None,
+        force: bool = False
     ) -> Tuple[str, Dict[str, Any]]:
         """
         Ejecuta el agente de compromisos, guarda el timeline completo en JSON
         y anexa la minuta ejecutiva tanto al .md como al .txt.
+        Evita escrituras duplicadas si la sesión ya fue finalizada (salvo force=True).
         """
         with self._lock:
             if not self.current_md_path or not os.path.exists(self.current_md_path):
                 self._init_session_files()
+
+            if self._is_finalized and self._last_report is not None and not force:
+                return (self.current_md_path, self._last_report)
 
             # 1. Generar reporte mediante el agente de compromisos
             report = agent.generate_meeting_report(self.entries)
@@ -199,55 +430,49 @@ class TranscriptManager:
             summary_md = agent.format_for_markdown(report)
             summary_txt = agent.format_for_txt(report)
 
-            duration_sec = audio_metadata.get("duration_seconds", 0.0) if audio_metadata else 0.0
-            duration_fmt = audio_metadata.get("duration_formatted", "00:00:00") if audio_metadata else "00:00:00"
+            if self._is_finalized and force:
+                # Reescribir limpiamente para no duplicar la minuta previa
+                md_body, txt_body = self._format_entries_for_files()
+                try:
+                    with open(self.current_md_path, "w", encoding="utf-8") as f:
+                        f.write(self._build_md_header(status="finalizado"))
+                        f.write(md_body)
+                        f.write(summary_md)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al reescribir minuta en archivo .md: {e}")
 
-            # 2. Anexar al archivo Markdown (.md)
-            try:
-                with open(self.current_md_path, "a", encoding="utf-8") as f:
-                    f.write(summary_md)
-                    f.flush()
-            except Exception as e:
-                print(f"[ERROR] Al anexar minuta al archivo .md: {e}")
+                try:
+                    with open(self.current_txt_path, "w", encoding="utf-8") as f:
+                        f.write(self._build_txt_header())
+                        f.write(txt_body)
+                        f.write(summary_txt)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al reescribir minuta en archivo .txt: {e}")
+            else:
+                # 2. Anexar al archivo Markdown (.md)
+                try:
+                    with open(self.current_md_path, "a", encoding="utf-8") as f:
+                        f.write(summary_md)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al anexar minuta al archivo .md: {e}")
 
-            # 3. Anexar al archivo .txt
-            try:
-                with open(self.current_txt_path, "a", encoding="utf-8") as f:
-                    f.write(summary_txt)
-                    f.flush()
-            except Exception as e:
-                print(f"[ERROR] Al anexar minuta al archivo .txt: {e}")
+                # 3. Anexar al archivo .txt
+                try:
+                    with open(self.current_txt_path, "a", encoding="utf-8") as f:
+                        f.write(summary_txt)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al anexar minuta al archivo .txt: {e}")
 
             # 4. Guardar archivo JSON maestro sincronizado para el futuro Frontend
-            distinct_speakers = sorted(list(set(e["speaker"] for e in self.entries if e.get("speaker"))))
-            json_payload = {
-                "session_id": self.session_id,
-                "title": "Sesión de Trabajo y Reunión Local",
-                "date": self.start_iso_time,
-                "audio_file": os.path.basename(self.current_wav_path) if self.current_wav_path else "",
-                "markdown_file": os.path.basename(self.current_md_path) if self.current_md_path else "",
-                "duration_seconds": duration_sec,
-                "duration_formatted": duration_fmt,
-                "speakers": distinct_speakers,
-                "total_segments": len(self.entries),
-                "segments": self.entries,
-                "summary": report
-            }
-
-            try:
-                with open(self.current_json_path, "w", encoding="utf-8") as f:
-                    json.dump(json_payload, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                print(f"[ERROR] Al guardar archivo JSON sincronizado: {e}")
-
             self._is_finalized = True
-            return (self.current_md_path, report)
+            self._last_report = report
+            self._write_json_unlocked(audio_metadata=audio_metadata, report=report)
 
-    def new_session(self) -> str:
-        """Cierra la sesión anterior e inicia una nueva reunión limpia."""
-        with self._lock:
-            self._init_session_files()
-            return self.current_md_path
+            return (self.current_md_path, report)
 
     def get_current_filepath(self) -> Optional[str]:
         return self.current_md_path or self.current_filepath

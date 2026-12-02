@@ -1,11 +1,43 @@
+# Python y entornos virtuales
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .venv/
 venv/
+env/
+*.venv/
+
+# Logs y rotación
 *.log
+*.log.*
+
+# Audios, respaldos y temporales
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.bak
+*.tmp
+
+# Datos sensibles de sesiones locales (grabaciones, transcripciones, traducciones)
 reuniones/
+reunion_*
+grabaciones/
+transcripciones/*
+!transcripciones/.gitkeep
+traducciones/
 test_reuniones_sync/
+
+# Configuración personal y secretos locales
+config.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDEs
 .idea/
 .vscode/

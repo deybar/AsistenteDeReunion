@@ -108,23 +108,31 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "theme": "dark_carbon",
     "opacity": 92,
     "font_size": 15,
-    "model_size": "base",              # "tiny", "base", "small" (multilingües)
-    "latency_mode": "ultra_fast",      # "ultra_fast", "balanced", "extended"
+    "model_size": "small",             # "small" (Alta precisión en paralelo), "base", "tiny"
+    "latency_mode": "high_accuracy",   # "high_accuracy", "extended", "balanced", "ultra_fast"
     "language": "es",                  # "es", "auto", "en"
     "audio_mode": "mixed",             # "mixed" (PC + Mic), "loopback" (solo PC), "microphone" (solo Mic)
+    "mic_muted": False,                # Control rápido de silencio del micrófono del PC
     "loopback_device_index": None,
     "mic_device_index": None,
     "user_label": "Tú",               # Etiqueta para el micrófono del usuario
+    "auto_record_on_start": False,     # Iniciar grabación manualmente con botón Grabar
     "auto_extract_summary": True,      # Activar agente al finalizar sesión
+    "post_process_llm": True,          # Pulido post-reunión con LLM tras retranscripción
+    "refine_model_size": "small",      # "small", "medium", "large-v3-turbo"
+    "custom_glossary": "",             # Términos técnicos / nombres propios separados por coma
     "ollama_enabled": True,            # Si Ollama está disponible, usarlo opcionalmente
     "ollama_model": "qwen2.5:3b",      # Modelo ligero y preciso para Ollama
     "ollama_url": "http://localhost:11434",
+    "allow_remote_ollama": False,      # Bloquea URLs fuera de localhost/127.0.0.1/::1 por defecto
     "save_dir": "reuniones",
     "window_pos_x": 100,
     "window_pos_y": 680,
-    "window_width": 940,
-    "window_height": 210,
-    "tools_expanded": True,
+    "window_width": 560,
+    "window_height": 52,
+    "expanded_height": 52,
+    "show_text_view": False,
+    "tools_expanded": False,
     "is_pinned": True
 }
 

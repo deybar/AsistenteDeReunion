@@ -133,46 +133,55 @@ def run_tests():
     print("=> TEST 2 superado exitosamente.")
 
     # -------------------------------------------------------------
-    # TEST 3: Interfaz Gráfica y Widget de Onda Reactiva
+    # TEST 3: Interfaz Gráfica Compacta, Onda Reactiva y Mute de Micrófono
     # -------------------------------------------------------------
-    print("\n[TEST 3] Verificación de la Interfaz HUD Zen (PyQt6):")
+    print("\n[TEST 3] Verificación de la Interfaz HUD Compacta (PyQt6):")
     from PyQt6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication(sys.argv)
 
-    from meeting_window import MeetingWindow, AudioWavePulseWidget
+    from meeting_window import MeetingWindow, RecordingState
 
     win_config = {
         "theme": "dark_carbon",
         "opacity": 94,
-        "font_size": 14,
-        "show_text_view": False,
+        "mic_muted": False,
         "window_pos_x": 100,
         "window_pos_y": 100,
-        "window_width": 640
+        "window_width": 560
     }
     win = MeetingWindow(win_config)
     win.show()
 
-    # Modo Zen / Cápsula minimalista: altura compacta
-    assert win.show_text_view == False
-    assert win.height() == 52, f"En modo Zen la altura debe ser 52 px, obtenida {win.height()}"
-    assert win.transcript_browser.isVisible() == False
+    # Cápsula compacta fija sin visor de texto en tiempo real
+    assert not hasattr(win, "transcript_browser"), "No debe existir transcript_browser en la UI compacta"
+    assert win.height() == 52, f"La altura compacta debe ser 52 px, obtenida {win.height()}"
 
-    # Medidor reactivo de audio
+    # Medidor reactivo de audio (solo en estado RECORDING)
+    win.set_recording_state(RecordingState.RECORDING)
     win.set_audio_level(0.85)
     assert win.audio_wave.level >= 0.85
 
-    # Alternar a modo expandido con texto visible
-    win._toggle_text_view()
-    assert win.show_text_view == True
-    assert win.transcript_browser.isVisible() == True
-    assert win.height() >= 180
-    print("  Alternancia entre Modo Zen (Cápsula 52 px) y Modo Expandido verificado correctamente.")
+    # Control de silencio de micrófono del PC
+    muted_events = []
+    win.mic_mute_toggled.connect(lambda m: muted_events.append(m))
+    assert win.is_mic_muted is False
+    win._on_mic_mute_clicked()
+    assert win.is_mic_muted is True
+    assert muted_events == [True]
+    assert win.btn_mic_mute.text() == "🔇"
+    win._on_mic_mute_clicked()
+    assert win.is_mic_muted is False
+    assert muted_events == [True, False]
+    assert win.btn_mic_mute.text() == "🎙️"
 
-    # Simular recepción de entrada con timestamps
-    win.append_transcript_entry("10:30:15", "Tú", "Probando visualizador HUD Zen", "mic", 2.0, 5.0)
-    assert win.lbl_speaker_badge.text() == "🎙️ Tú"
-    print("  Recepción de intervención en la cápsula verificada.")
+    # Indicador no bloqueante de trabajos en segundo plano
+    win.set_background_jobs_count(2)
+    assert win.lbl_bg_jobs.isVisible() is True
+    assert "2" in win.lbl_bg_jobs.text()
+    win.set_background_jobs_count(0)
+    assert win.lbl_bg_jobs.isVisible() is False
+
+    print("  Cápsula compacta (52px), mute de micrófono e indicador de 2º plano verificados.")
     print("=> TEST 3 superado exitosamente.")
 
     # -------------------------------------------------------------

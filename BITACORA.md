@@ -73,6 +73,15 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [1.3.0] - 2026-12-02
+#### Añadido / Mejorado
+- **Iconos Vectoriales Minimalistas en Trazos (`icons.py`):** Reemplazo de emojis en la cápsula HUD (`mic`/`mic_off`, `record_circle`/`stop_square`/`hourglass`, `pause`/`play`, `sparkles` en Minuta, `grid` de 4 cuadritos en Más opciones y `close`) adaptados automáticamente al tema visual activo.
+- **Popover de Confirmación y Estado Intermedio (`meeting_window.py`):** Confirmación flotante no bloqueante (`StopConfirmPopup`) junto al botón al detener una grabación y estado intermedio amarillo **`Deteniendo...`** con icono de reloj de arena mientras se cierra y guarda el audio.
+- **Soporte Multi-Pantalla y Escritorios Virtuales (`window_utils.py`, `meeting_window.py`, `main.py`):** Rescate automático `ensure_on_screen()` ante desconexión/cambio de monitores (con soporte de coordenadas negativas) y bandera `Qt.WindowType.Tool` para persistencia nativa en todos los escritorios virtuales de Windows sin ensuciar la barra de tareas.
+
+#### Corregido
+- **Estabilidad de Captura WASAPI/Bluetooth (`audio_mixer_capture.py`):** `silent_stream` adaptado dinámicamente a los canales reales del dispositivo de salida (evita cortes en perfiles Bluetooth Hands-Free mono) y watchdog con reconexión automática si loopback o micrófono quedan sin callbacks por > 4.5 s o pasan a estado inactivo.
+
 ### [1.2.0] - 2026-11-20
 #### Diagnóstico de Sesiones Reales Nocturnas (00:34–01:35 a.m.)
 Del análisis de `asistente_reunion.log`, `reunion_20261120_013023.md`/`.wav` (vídeo técnico YouTube sobre Espressif ESP-Mosaico/ESP32/ESP8266) y `reunion_20261120_003428.wav` (micrófono bajo volumen) en `Intel Core i7-6500U`:
