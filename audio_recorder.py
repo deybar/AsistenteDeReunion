@@ -191,3 +191,133 @@ class AudioMeetingRecorder:
         m = (secs % 3600) // 60
         s = secs % 60
         return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def compress_audio_file(
+    wav_path: str,
+    target_format: str = "flac",
+    delete_original: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Comprime un archivo .wav PCM a .flac (sin pérdida) o .opus (OGG/Opus alta compresión)
+    usando PyAV local (100% offline). Retorna metadatos del archivo generado o None si no aplica.
+    """
+    fmt = (target_format or "").strip().lower()
+    if fmt not in ("flac", "opus"):
+        return None
+    if not wav_path or not os.path.exists(wav_path) or os.path.getsize(wav_path) <= 44:
+        return None
+
+    try:
+        import av
+    except ImportError as exc:
+        logger.warning("PyAV no está disponible para compresión %s: %s", fmt, exc)
+        return None
+
+    base, _ = os.path.splitext(wav_path)
+    out_path = f"{base}.{fmt}"
+    tmp_path = f"{out_path}.tmp"
+    original_size_mb = round(os.path.getsize(wav_path) / (1024 * 1024), 3)
+
+    in_container = None
+    out_container = None
+    try:
+        in_container = av.open(wav_path, mode="r")
+        audio_streams = [s for s in in_container.streams if s.type == "audio"]
+        if not audio_streams:
+            return None
+        in_stream = audio_streams[0]
+        channels = in_stream.channels or 1
+        layout_name = in_stream.layout.name if in_stream.layout else ("stereo" if channels == 2 else "mono")
+        in_rate = in_stream.rate or 16000
+
+        if fmt == "flac":
+            container_fmt = "flac"
+            codec_name = "flac"
+            target_rate = in_rate
+            sample_fmt = "s16"
+        else:
+            container_fmt = "ogg"
+            codec_name = "libopus"
+            target_rate = 48000
+            sample_fmt = "s16"
+
+        out_container = av.open(tmp_path, mode="w", format=container_fmt)
+        out_stream = out_container.add_stream(codec_name, rate=target_rate)
+        try:
+            out_stream.layout = layout_name
+        except Exception:
+            pass
+        if fmt == "opus":
+            out_stream.bit_rate = 48000
+
+        resampler = av.AudioResampler(
+            format=sample_fmt,
+            layout=layout_name,
+            rate=target_rate,
+        )
+
+        next_pts = 0
+        for frame in in_container.decode(in_stream):
+            for out_frame in resampler.resample(frame):
+                out_frame.pts = next_pts
+                next_pts += out_frame.samples
+                for packet in out_stream.encode(out_frame):
+                    out_container.mux(packet)
+
+        for out_frame in resampler.resample(None):
+            out_frame.pts = next_pts
+            next_pts += out_frame.samples
+            for packet in out_stream.encode(out_frame):
+                out_container.mux(packet)
+
+        for packet in out_stream.encode(None):
+            out_container.mux(packet)
+
+        out_container.close()
+        out_container = None
+        in_container.close()
+        in_container = None
+
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return None
+
+        os.replace(tmp_path, out_path)
+        compressed_size_mb = round(os.path.getsize(out_path) / (1024 * 1024), 3)
+
+        deleted = False
+        if delete_original and os.path.abspath(out_path) != os.path.abspath(wav_path):
+            try:
+                os.remove(wav_path)
+                deleted = True
+            except OSError as exc:
+                logger.warning("No se pudo eliminar WAV original '%s': %s", wav_path, exc)
+
+        return {
+            "filepath": out_path,
+            "filename": os.path.basename(out_path),
+            "format": fmt,
+            "original_size_mb": original_size_mb,
+            "compressed_size_mb": compressed_size_mb,
+            "deleted_original": deleted,
+        }
+    except Exception as exc:
+        logger.warning("Error comprimiendo '%s' a %s: %s", wav_path, fmt, exc)
+        if out_container is not None:
+            try:
+                out_container.close()
+            except Exception:
+                pass
+        if in_container is not None:
+            try:
+                in_container.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return None

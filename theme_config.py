@@ -116,6 +116,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "offline_diarization_enabled": True,  # Diarización neuronal offline CAM++ al finalizar reunión
     "diarization_threshold": 0.58,     # Umbral de distancia coseno para separar hablantes remotos
     "consolidate_transcript": True,    # Unir turnos consecutivos del mismo hablante en párrafos continuos
+    "audio_compression": "none",       # "none" (.wav), "flac", "opus"
+    "delete_wav_after_compression": False,
     "loopback_device_index": None,
     "mic_device_index": None,
     "user_label": "Tú",               # Etiqueta para el micrófono del usuario

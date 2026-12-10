@@ -10,6 +10,8 @@
     "offline_diarization_enabled": true,
     "diarization_threshold": 0.58,
     "consolidate_transcript": true,
+    "audio_compression": "none",
+    "delete_wav_after_compression": false,
     "loopback_device_index": null,
     "mic_device_index": null,
     "user_label": "Tú",

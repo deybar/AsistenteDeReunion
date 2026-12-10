@@ -25,8 +25,8 @@ El proyecto es un asistente de reuniones de escritorio para Windows diseñado pa
 | **DT-AR01** | **Rendimiento** | Scroll continuo de transcripción saturaba la GPU/CPU y distraía en reuniones. | **RESUELTO (v1.1.0 HUD Zen)** |
 | **DT-AR02** | **Almacenamiento** | Solo se guardaba texto plano `.txt`; no había archivo de audio ni marcas de tiempo relativas. | **RESUELTO (v1.1.0 WAV + MD + JSON)** |
 | **DT-AR03** | **Robustez Arranque** | Fallo por import de typing `Any` en `audio_mixer_capture.py`. | **RESUELTO (v1.1.0)** |
-| **DT-AR04** | **Diarización Dinámica** | La diarización actual diferencia entre Tú (mic) y Colegas (loopback con clustering acústico). Podría enriquecerse con perfiles de voz precargados de compañeros recurrentes. | **Media** |
-| **DT-AR05** | **Compresión Opcional** | Los archivos `.wav` son PCM 16kHz (~1.9 MB/minuto). Evaluar compresión local a `.opus` o `.flac` al finalizar la reunión si el usuario desea ahorrar espacio. | **Media** |
+| **DT-AR04** | **Diarización Dinámica** | La diarización diferencia Tú (mic), hablantes remotos vía CAM++ y permite asignar nombres reales al vuelo o tras finalizar (`SpeakerRenameDialog`). | **RESUELTO (v1.5.0 / Issue #1)** |
+| **DT-AR05** | **Compresión Opcional** | Compresión local opcional post-sesión a `.flac` (sin pérdida) o `.opus` mediante PyAV (`compress_audio_file`) tras finalizar transcripción/diarización. | **RESUELTO (v1.5.0 / Issue #1)** |
 | **DT-AR06** | **Atajos Globales (Mute)** | Botón de silencio rápido o atajo global de teclado para pausar temporalmente la captura/grabación. | **Alta** |
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
 
 ### 🔹 Fase 2: Atajos Globales y Enriquecimiento de Diarización
 - [ ] Atajo global de teclado (ej. `Ctrl+Shift+M`) para Pausar / Reanudar la captura de audio en cualquier momento.
-- [ ] Soporte para bautizar a los participantes durante o al final de la reunión (ej: renombrar `Participante 1` a `Carlos`).
+- [x] Soporte para bautizar a los participantes durante o al final de la reunión (ej: renombrar `Participante 1` a nombre real en `.md`, `.txt` y `.json`).
 - [ ] Selector de micrófono / dispositivo de salida directo desde el menú de opciones sin editar `config.json`.
 
 ### 🔹 Fase 3: Visor / Intérprete Interactivo de Grabaciones
@@ -72,6 +72,11 @@ flowchart LR
 ## 📝 4. Registro Histórico de Cambios (Changelog)
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
+
+### [1.5.0] - 2026-12-10
+#### Añadido (Issue #1 — Renombrar Participantes y Compresión Opcional)
+- **Renombrar Participantes (`speaker_rename_dialog.py`, `transcript_manager.py`, `meeting_window.py`, `summary_dialog.py`, `main.py`):** Nuevo diálogo temático `SpeakerRenameDialog` y métodos `TranscriptManager.rename_speakers()` / `rename_speakers_in_session_file()` que actualizan hablantes, compromisos, `.md`, `.txt` y `.json` de forma sincronizada.
+- **Compresión Opcional `.flac` / `.opus` (`audio_recorder.py`, `meeting_window.py`, `main.py`, `theme_config.py`, `requirements.txt`):** Nueva función `compress_audio_file()` basada en PyAV (`av>=12.0.0`) con selector en menú (`Sin compresión (.wav)`, `FLAC sin pérdida (.flac)`, `Opus alta compresión (.opus)`) y opción para conservar o eliminar el `.wav` original tras finalizar la transcripción y diarización (`test_rename_and_compression.py`).
 
 ### [1.4.0] - 2026-12-10
 #### Añadido / Mejorado
