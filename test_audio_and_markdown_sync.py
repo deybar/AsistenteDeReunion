@@ -161,18 +161,42 @@ def run_tests():
     win.set_audio_level(0.85)
     assert win.audio_wave.level >= 0.85
 
-    # Control de silencio de micrófono del PC
+    # Control de silencio de micrófono del PC (sin crash por trazos/tema + señal emitida)
     muted_events = []
     win.mic_mute_toggled.connect(lambda m: muted_events.append(m))
     assert win.is_mic_muted is False
     win._on_mic_mute_clicked()
     assert win.is_mic_muted is True
     assert muted_events == [True]
-    assert win.btn_mic_mute.text() == "🔇"
+    assert not win.btn_mic_mute.icon().isNull()
+    assert "SILENCIADO" in win.btn_mic_mute.toolTip()
     win._on_mic_mute_clicked()
     assert win.is_mic_muted is False
     assert muted_events == [True, False]
-    assert win.btn_mic_mute.text() == "🎙️"
+    assert not win.btn_mic_mute.icon().isNull()
+    assert "activo" in win.btn_mic_mute.toolTip()
+
+    # Vista miniatura: encoger -> punto verde + tiempo sin reloj; clic -> ampliar
+    assert win.is_mini_mode is False
+    win.elapsed_seconds = 65
+    win.set_mini_mode(True)
+    assert win.is_mini_mode is True
+    assert win.mini_bar.isVisible() is True
+    assert win.header.isVisible() is False
+    assert win.height() == win.MINI_HEIGHT
+    assert "⏱" not in win.mini_timer_lbl.text()
+    win.set_audio_level(0.75)
+    assert win.mini_pulse_dot.level >= 0.70
+    win.set_mini_mode(False)
+    assert win.is_mini_mode is False
+    assert win.header.isVisible() is True
+    assert win.height() == win.COMPACT_HEIGHT
+
+    # Modo incógnito: señal emitida desde botón
+    incog_events = []
+    win.incognito_requested.connect(lambda: incog_events.append(True))
+    win._on_incognito_clicked()
+    assert incog_events == [True]
 
     # Indicador no bloqueante de trabajos en segundo plano
     win.set_background_jobs_count(2)
@@ -181,7 +205,7 @@ def run_tests():
     win.set_background_jobs_count(0)
     assert win.lbl_bg_jobs.isVisible() is False
 
-    print("  Cápsula compacta (52px), mute de micrófono e indicador de 2º plano verificados.")
+    print("  Cápsula compacta (52px), vista miniatura, incógnito y mute de micrófono verificados.")
     print("=> TEST 3 superado exitosamente.")
 
     # -------------------------------------------------------------
@@ -227,10 +251,26 @@ def run_tests():
 
     print(f"  Segmentos consolidados generados en modo mixto: {len(q_items)}")
     assert len(q_items) == 1, f"Se esperaba 1 segmento consolidado, obtenidos {len(q_items)}"
-    seg_audio, seg_src, _, seg_start, seg_end = q_items[0]
+    seg_audio, seg_src, _, seg_start, seg_end = q_items[0][:5]
     print(f"  Canal: {seg_src} | Muestras: {len(seg_audio)} ({len(seg_audio)/16000:.2f}s) | Rango: {seg_start:.2f}s -> {seg_end:.2f}s")
     assert seg_src == "mic", f"Canal esperado 'mic', obtenido {seg_src}"
     assert len(seg_audio) >= 16000 * 2.0, f"Segmento fragmentado: solo {len(seg_audio)} muestras"
+
+    # 4A-bis. Verificar que high_accuracy NO descarta frases cortas (<4s) seguidas de pausa real
+    short_q = queue.Queue()
+    ha_tx = LiveMeetingTranscriber(audio_queue=short_q, latency_mode="high_accuracy")
+    ha_tx.is_running = True
+    t_ha = threading.Thread(target=ha_tx._process_audio_loop, daemon=True)
+    t_ha.start()
+    for _ in range(18):  # 1.8s de habla (< 4.0s min_speech)
+        short_q.put((voice_chunk, "pc"))
+    for _ in range(18):  # 1.8s de silencio (>= 1.55s short_flush_pause)
+        short_q.put((silent_chunk, "pc"))
+    time.sleep(0.35)
+    ha_tx.is_running = False
+    t_ha.join(timeout=1.0)
+    assert not ha_tx._transcribe_queue.empty(), "high_accuracy descartó una intervención corta válida de 1.8s"
+    print("  Fix de frases cortas en modo high_accuracy verificado (1.8s encolado correctamente).")
 
     # 4B. Verificar duración WAV 1:1 en AudioMixerCaptureManager modo mixed
     wav_mix_path = os.path.join(test_dir, "test_mixed_1to1.wav")
@@ -251,6 +291,92 @@ def run_tests():
     print(f"  Duración WAV mixto grabado (2.0s reales): {mix_meta['duration_seconds']}s")
     assert 1.9 <= mix_meta["duration_seconds"] <= 2.1, f"Deriva temporal WAV detectada: {mix_meta['duration_seconds']}s"
     print("=> TEST 4 superado exitosamente.")
+
+    # -------------------------------------------------------------
+    # TEST 5: Consolidación de Párrafos y Clustering Offline de Hablantes
+    # -------------------------------------------------------------
+    print("\n[TEST 5] Verificación de Consolidación Continua y Clustering Offline:")
+    from speaker_diarizer import OfflineNeuralDiarizer
+
+    fragmented = [
+        {"start_sec": 0.0, "end_sec": 4.0, "speaker": "Participante 1", "source": "pc", "text": "Entonces la opción es bajar la capacitancia, pero bajar", "clock_time": "08:48:22"},
+        {"start_sec": 4.0, "end_sec": 6.0, "speaker": "Participante 1", "source": "pc", "text": "la capacitancia significa que el único proveedor que he", "clock_time": "08:48:26"},
+        {"start_sec": 6.0, "end_sec": 8.0, "speaker": "Participante 1", "source": "pc", "text": "encontrado es uno chino.", "clock_time": "08:48:28"},
+        {"start_sec": 9.0, "end_sec": 13.0, "speaker": "Participante 2", "source": "pc", "text": "Entiendo, revisemos el stock de ese proveedor.", "clock_time": "08:48:31"},
+    ]
+    merged = TranscriptManager.consolidate_entries(fragmented)
+    assert len(merged) == 2, f"Se esperaban 2 bloques consolidados, obtenidos {len(merged)}"
+    assert merged[0]["time_range"] == "00:00 ➔ 00:08"
+    assert "bajar la capacitancia significa" in merged[0]["text"]
+    assert merged[1]["speaker"] == "Participante 2"
+
+    # Clustering sobre embeddings ortogonales simulados (2 hablantes distintos)
+    v1 = np.zeros(16, dtype=np.float32); v1[0] = 1.0
+    v2 = np.zeros(16, dtype=np.float32); v2[1] = 1.0
+    spk_ids = OfflineNeuralDiarizer.cluster_embeddings(
+        embeddings=[v1, v1, v2, v2, v1],
+        durations=[3.0, 2.5, 3.0, 2.2, 2.8],
+        gaps=[0.0, 0.4, 1.5, 0.3, 1.2],
+        distance_threshold=0.58,
+    )
+    assert spk_ids == [1, 1, 2, 2, 1], f"Clustering inesperado: {spk_ids}"
+    print("  Consolidación sin fragmentación y clustering offline verificados.")
+    print("=> TEST 5 superado exitosamente.")
+
+    # -------------------------------------------------------------
+    # TEST 6: Biblioteca de Glosario Externa (Export / Import / Alias / UI)
+    # -------------------------------------------------------------
+    print("\n[TEST 6] Verificación de GlossaryManager y GlossaryDialog:")
+    from glossary_manager import GlossaryManager
+    from glossary_dialog import GlossaryDialog
+
+    lib_path = os.path.join(test_dir, "test_biblioteca_glosario.json")
+    pack_txt = os.path.join(test_dir, "test_pack.txt")
+    export_json = os.path.join(test_dir, "test_export.json")
+    for p in (lib_path, pack_txt, export_json):
+        if os.path.exists(p):
+            os.remove(p)
+
+    gm = GlossaryManager(library_path=lib_path)
+    res_add = gm.add_terms("capacitancia, firmware, capacitancia", category="propias")
+    assert res_add["added"] == 2 and res_add["total"] == 2
+    gm.add_terms("samples", category="ingles_tecnico", aliases=["sampol", "sampols"])
+    gm.add_terms("PMIC", category="electronica_y_hardware", aliases=["pmig"])
+    gm.add_terms("leakage", category="electronica_y_hardware", aliases=["licas"])
+
+    # Verificar límites de prompt/hotwords y reemplazo por alias fonéticos
+    prompt_terms = gm.build_asr_prompt_terms(max_chars=520, max_terms=55)
+    assert len(prompt_terms) <= 520 and "capacitancia" in prompt_terms
+    hotwords = gm.build_hotwords_string(max_chars=400, max_terms=45)
+    assert hotwords is not None and "samples" in hotwords
+    corrected = gm.apply_alias_corrections("Pedimos sampol para probar el licas del pmig.")
+    assert corrected == "Pedimos samples para probar el leakage del PMIC.", f"Alias inesperado: {corrected}"
+
+    # Exportar a JSON y TXT + importar en modo merge y replace
+    assert gm.export_library(export_json) == 5
+    assert gm.export_library(pack_txt) == 5
+    with open(pack_txt, "a", encoding="utf-8") as fh:
+        fh.write("supercapacitor\n")
+    imp_merge = gm.import_library(pack_txt, mode="merge")
+    assert imp_merge["added"] == 1 and imp_merge["total"] == 6
+
+    imp_rep = gm.import_library(export_json, mode="replace")
+    assert imp_rep["total"] == 5
+    assert gm.remove_terms(["firmware"]) == 1
+
+    # Verificar diálogo PyQt6 sin padre Frameless+Tool
+    dlg = GlossaryDialog(gm, theme_key="dark_carbon")
+    dlg.txt_new_term.setText("osciloscopio")
+    dlg._on_add_clicked()
+    assert any(e["term"] == "osciloscopio" for e in gm.list_entries())
+    dlg.close()
+
+    for p in (lib_path, pack_txt, export_json):
+        if os.path.exists(p):
+            os.remove(p)
+
+    print("  GlossaryManager (alta, dedup, export/import, alias, prompt) y GlossaryDialog verificados.")
+    print("=> TEST 6 superado exitosamente.")
 
     print("\n" + "=" * 65)
     print("  RESULTADO: TODOS LOS TESTS PASARON CON ÉXITO (100% OPERATIVO)")

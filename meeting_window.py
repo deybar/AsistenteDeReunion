@@ -10,7 +10,7 @@ Incluye:
 
 from enum import Enum
 from typing import Dict, Any, Optional
-from PyQt6.QtCore import Qt, QPoint, pyqtSignal, QRectF, QTimer, QSize
+from PyQt6.QtCore import Qt, QPoint, QPointF, pyqtSignal, QRectF, QTimer, QSize
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QGraphicsDropShadowEffect, QFrame,
@@ -21,6 +21,8 @@ from PyQt6.QtGui import QColor, QCursor, QPainter, QShortcut, QKeySequence
 from theme_config import THEMES, get_theme_data, save_config
 from icons import make_stroke_icon
 from window_utils import DesktopFollowController, ensure_widget_on_screen, get_screen_for_point
+from glossary_manager import GlossaryManager
+from glossary_dialog import GlossaryDialog
 
 
 class RecordingState(str, Enum):
@@ -89,6 +91,131 @@ class AudioWavePulseWidget(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(QRectF(x, y, bar_w, bar_h), 2, 2)
         painter.end()
+
+
+class SpeakerPulseDotWidget(QWidget):
+    """Punto luminoso compacto para vista miniatura que pulsa al ritmo del hablante."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self.level = 0.0
+        self._state: RecordingState = RecordingState.LOADING
+        self._blink_phase = 0.0
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.timeout.connect(self._tick_anim)
+        self._anim_timer.start(55)
+
+    def set_level(self, lvl: float):
+        if lvl <= 0.0:
+            self.level = 0.0
+        else:
+            self.level = max(self.level, min(1.0, float(lvl)))
+        self.update()
+
+    def set_state(self, state: RecordingState):
+        self._state = state
+        if state != RecordingState.RECORDING:
+            self.level = 0.0
+        self.update()
+
+    def _tick_anim(self):
+        changed = False
+        if self.level > 0.04:
+            self.level *= 0.80
+            changed = True
+        elif self.level != 0.0:
+            self.level = 0.0
+            changed = True
+
+        if self._state == RecordingState.RECORDING:
+            self._blink_phase = (self._blink_phase + 0.22) % 6.283185
+            changed = True
+        if changed:
+            self.update()
+
+    def paintEvent(self, event):
+        import math
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+
+        if self._state == RecordingState.RECORDING:
+            idle_pulse = 0.5 + 0.5 * math.sin(self._blink_phase)
+            intensity = max(self.level, 0.25 * idle_pulse)
+            halo_r = 4.5 + 2.8 * intensity
+            core_r = 3.4 + 1.1 * min(1.0, self.level * 1.2)
+            halo_alpha = int(45 + 115 * intensity)
+            core_alpha = int(175 + 80 * max(self.level, 0.45 * idle_pulse))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(16, 185, 129, halo_alpha))
+            painter.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+            painter.setBrush(QColor(52, 211, 153, core_alpha))
+            painter.drawEllipse(QPointF(cx, cy), core_r, core_r)
+        elif self._state == RecordingState.PAUSED:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(245, 158, 11, 220))
+            painter.drawEllipse(QPointF(cx, cy), 3.8, 3.8)
+        elif self._state in (RecordingState.STOPPING, RecordingState.REFINING):
+            color = QColor(168, 85, 247, 220) if self._state == RecordingState.REFINING else QColor(245, 158, 11, 220)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(cx, cy), 3.8, 3.8)
+        else:
+            color = QColor(56, 189, 248, 200) if self._state in (RecordingState.IDLE, RecordingState.STOPPED) else QColor(161, 161, 170, 180)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(cx, cy), 3.5, 3.5)
+
+        painter.end()
+
+
+class MiniCapsuleBar(QFrame):
+    """Vista miniatura ultra-compacta: punto verde reactivo + tiempo (sin reloj). Clic para ampliar; arrastrar para mover."""
+
+    def __init__(self, parent_window):
+        super().__init__(parent_window)
+        self.window = parent_window
+        self._press_global: Optional[QPoint] = None
+        self._has_dragged = False
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setToolTip("Clic para ampliar barra • Arrastrar para mover • Clic derecho para opciones")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = event.globalPosition().toPoint()
+            self._has_dragged = False
+            self.window.start_drag(self._press_global)
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.window._show_mini_context_menu(event.globalPosition().toPoint())
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._press_global is not None:
+            cur = event.globalPosition().toPoint()
+            if (cur - self._press_global).manhattanLength() > 4:
+                self._has_dragged = True
+            if self._has_dragged:
+                self.window.do_drag(cur)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.window.end_drag()
+            was_drag = self._has_dragged
+            self._press_global = None
+            self._has_dragged = False
+            if not was_drag:
+                self.window.set_mini_mode(False)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
 
 class DraggableHeader(QFrame):
@@ -266,6 +393,8 @@ class MeetingWindow(QWidget):
     stop_recording_requested = pyqtSignal()
     toggle_pause_requested = pyqtSignal()
     mic_mute_toggled = pyqtSignal(bool)
+    incognito_requested = pyqtSignal()
+    timer_ticked = pyqtSignal(int)
     refine_transcript_requested = pyqtSignal()
     glossary_changed = pyqtSignal(str)
     refine_model_changed = pyqtSignal(str)
@@ -282,17 +411,23 @@ class MeetingWindow(QWidget):
     language_changed = pyqtSignal(str)
 
     COMPACT_HEIGHT = 52
+    MINI_HEIGHT = 36
     DEFAULT_WIDTH = 560
 
-    def __init__(self, config: Dict[str, Any]):
+    def __init__(self, config: Dict[str, Any], glossary_manager: Optional[GlossaryManager] = None):
         super().__init__()
         self.config = config
+        self.glossary_manager = glossary_manager if glossary_manager is not None else GlossaryManager(
+            self.config.get("glossary_library_path") or None
+        )
         self.theme_data = get_theme_data(self.config.get("theme", "dark_carbon"))
 
         self._is_dragging = False
         self._drag_start_offset = QPoint(0, 0)
         self.is_paused = False
         self.is_mic_muted = bool(self.config.get("mic_muted", False))
+        self.is_mini_mode = False
+        self._expanded_width = max(500, min(760, int(self.config.get("window_width", self.DEFAULT_WIDTH))))
         self.recording_state: RecordingState = RecordingState.LOADING
         self.has_recorded_audio: bool = False
         self.background_jobs_count: int = 0
@@ -360,11 +495,15 @@ class MeetingWindow(QWidget):
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(6)
 
-        # 1. Tirador de arrastre
-        self.drag_icon = QLabel("⠿", self.header)
-        self.drag_icon.setToolTip("Arrastra desde aquí para mover la cápsula")
-        self.drag_icon.setStyleSheet("font-size: 13px; font-weight: bold; color: #71717a;")
-        header_layout.addWidget(self.drag_icon)
+        # 1. Botón de encoger a vista miniatura (reemplaza la matriz de 6 puntos)
+        self.btn_mini_toggle = QPushButton("", self.header)
+        self.btn_mini_toggle.setObjectName("btn_mini_toggle")
+        self.btn_mini_toggle.setFixedSize(22, 22)
+        self.btn_mini_toggle.setIconSize(QSize(13, 13))
+        self.btn_mini_toggle.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mini_toggle.setToolTip("Encoger a vista miniatura (solo pulso y tiempo)")
+        self.btn_mini_toggle.clicked.connect(lambda: self.set_mini_mode(True))
+        header_layout.addWidget(self.btn_mini_toggle)
 
         # 2. Indicador luminoso de estado
         self.status_dot = QLabel("◌ CARGANDO", self.header)
@@ -475,6 +614,16 @@ class MeetingWindow(QWidget):
         self.btn_more.clicked.connect(self._show_more_menu)
         header_layout.addWidget(self.btn_more)
 
+        # 11b. Botón Modo Incógnito (oculta completamente la barra sin delatar grabación)
+        self.btn_incognito = QPushButton("", self.header)
+        self.btn_incognito.setObjectName("btn_incognito")
+        self.btn_incognito.setToolTip("Modo incógnito: ocultar barra sin indicadores visibles (Ctrl+Shift+H)")
+        self.btn_incognito.setFixedSize(24, 22)
+        self.btn_incognito.setIconSize(QSize(14, 14))
+        self.btn_incognito.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_incognito.clicked.connect(self._on_incognito_clicked)
+        header_layout.addWidget(self.btn_incognito)
+
         # 12. Botón Minimizar a bandeja
         self.btn_close = QPushButton("", self.header)
         self.btn_close.setToolTip("Ocultar a la bandeja del sistema")
@@ -485,6 +634,25 @@ class MeetingWindow(QWidget):
         header_layout.addWidget(self.btn_close)
 
         self.card_layout.addWidget(self.header)
+
+        # --- VISTA MINIATURA ULTRA-COMPACTA (Punto reactivo + tiempo sin reloj) ---
+        self.mini_bar = MiniCapsuleBar(self)
+        self.mini_bar.setObjectName("mini_bar")
+        mini_layout = QHBoxLayout(self.mini_bar)
+        mini_layout.setContentsMargins(2, 0, 4, 0)
+        mini_layout.setSpacing(6)
+
+        self.mini_pulse_dot = SpeakerPulseDotWidget(self.mini_bar)
+        mini_layout.addWidget(self.mini_pulse_dot)
+
+        self.mini_timer_lbl = QLabel("00:00", self.mini_bar)
+        self.mini_timer_lbl.setObjectName("mini_timer_lbl")
+        self.mini_timer_lbl.setStyleSheet("color: #f4f4f5; font-size: 11px; font-weight: 700; font-family: monospace;")
+        mini_layout.addWidget(self.mini_timer_lbl)
+
+        self.mini_bar.hide()
+        self.card_layout.addWidget(self.mini_bar)
+
         main_layout.addWidget(self.card)
 
         self.stop_confirm_popup = StopConfirmPopup(self)
@@ -499,6 +667,9 @@ class MeetingWindow(QWidget):
 
         self.sc_mic_mute = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
         self.sc_mic_mute.activated.connect(self._on_mic_mute_clicked)
+
+        self.sc_incognito = QShortcut(QKeySequence("Ctrl+Shift+H"), self)
+        self.sc_incognito.activated.connect(self._on_incognito_clicked)
 
         self.sc_minuta = QShortcut(QKeySequence("Ctrl+M"), self)
         self.sc_minuta.activated.connect(self._on_minuta_clicked)
@@ -526,9 +697,12 @@ class MeetingWindow(QWidget):
 
     def _refresh_static_icons(self):
         fg = self.theme_data.get("text_main", "#f4f4f5")
+        muted = self.theme_data.get("text_muted", "#a1a1aa")
+        self.btn_mini_toggle.setIcon(make_stroke_icon("collapse_left", muted, 13))
         self.btn_pause.setIcon(make_stroke_icon("play" if self.recording_state == RecordingState.PAUSED else "pause", fg, 13))
         self.btn_minuta.setIcon(make_stroke_icon("sparkles", "#ffffff", 13))
         self.btn_more.setIcon(make_stroke_icon("grid", fg, 14))
+        self.btn_incognito.setIcon(make_stroke_icon("incognito", fg, 14))
         self.btn_close.setIcon(make_stroke_icon("close", fg, 13))
 
     def set_mic_muted(self, muted: bool, emit_signal: bool = False):
@@ -536,20 +710,70 @@ class MeetingWindow(QWidget):
         self.config["mic_muted"] = self.is_mic_muted
         save_config(self.config)
         self._refresh_mic_mute_button()
-        self._refresh_static_icons()
-        self.stop_confirm_popup.apply_theme(t)
-
-    def ensure_on_screen(self):
-        """Garantiza que la cápsula quede visible dentro de las pantallas conectadas."""
-        if ensure_widget_on_screen(self, prefer_cursor_screen=False, bottom_docked=True):
-            self.config["window_pos_x"] = self.pos().x()
-            self.config["window_pos_y"] = self.pos().y()
-            save_config(self.config)
         if emit_signal:
             self.mic_mute_toggled.emit(self.is_mic_muted)
 
     def _on_mic_mute_clicked(self):
         self.set_mic_muted(not self.is_mic_muted, emit_signal=True)
+
+    def _on_incognito_clicked(self):
+        self.stop_confirm_popup.hide()
+        self.incognito_requested.emit()
+
+    def _update_mini_geometry(self):
+        if not self.is_mini_mode:
+            return
+        has_hours = (self.elapsed_seconds >= 3600)
+        mini_w = 108 if has_hours else 90
+        self.setMinimumSize(mini_w, self.MINI_HEIGHT)
+        self.setMaximumSize(mini_w, self.MINI_HEIGHT)
+        self.resize(mini_w, self.MINI_HEIGHT)
+
+    def set_mini_mode(self, mini: bool):
+        """Alterna entre la barra completa y la vista miniatura (punto verde + tiempo sin reloj)."""
+        target = bool(mini)
+        if target == self.is_mini_mode:
+            return
+        self.is_mini_mode = target
+        if target:
+            self._expanded_width = max(500, min(760, self.width()))
+            self.stop_confirm_popup.hide()
+            self.header.hide()
+            self.mini_bar.show()
+            self.card_layout.setContentsMargins(8, 4, 8, 4)
+            self._update_mini_geometry()
+        else:
+            self.mini_bar.hide()
+            self.header.show()
+            self.card_layout.setContentsMargins(10, 6, 10, 6)
+            self.setMinimumSize(500, self.COMPACT_HEIGHT)
+            self.setMaximumSize(760, self.COMPACT_HEIGHT)
+            self.resize(self._expanded_width, self.COMPACT_HEIGHT)
+        self.ensure_on_screen()
+
+    def _show_mini_context_menu(self, global_pos: QPoint):
+        menu = QMenu(self)
+        act_expand = menu.addAction("⤢ Ampliar barra")
+        act_expand.triggered.connect(lambda: self.set_mini_mode(False))
+
+        act_incog = menu.addAction("🕶️ Modo incógnito (ocultar)")
+        act_incog.triggered.connect(self._on_incognito_clicked)
+
+        menu.addSeparator()
+
+        mic_label = "🎙️ Reactivar Micrófono" if self.is_mic_muted else "🔇 Silenciar Micrófono"
+        act_mic = menu.addAction(mic_label)
+        act_mic.triggered.connect(self._on_mic_mute_clicked)
+
+        if self.recording_state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            pause_label = "▶️ Reanudar" if self.recording_state == RecordingState.PAUSED else "⏸️ Pausar"
+            act_pause = menu.addAction(pause_label)
+            act_pause.triggered.connect(self._on_pause_clicked)
+
+            act_stop = menu.addAction("⏹️ Detener grabación")
+            act_stop.triggered.connect(self._confirm_stop_recording)
+
+        menu.exec(global_pos)
 
     def set_background_jobs_count(self, count: int):
         """Muestra cuántas sesiones anteriores están terminando de transcribirse en segundo plano."""
@@ -578,6 +802,8 @@ class MeetingWindow(QWidget):
             st = RecordingState.IDLE
 
         self.recording_state = st
+        if hasattr(self, "mini_pulse_dot"):
+            self.mini_pulse_dot.set_state(st)
 
         rec_btn_idle_style = """
             QPushButton {
@@ -761,13 +987,21 @@ class MeetingWindow(QWidget):
             h = m // 60
             m = m % 60
             if h > 0:
-                self.lbl_timer.setText(f"⏱️ {h:02d}:{m:02d}:{s:02d}")
+                time_str = f"{h:02d}:{m:02d}:{s:02d}"
             else:
-                self.lbl_timer.setText(f"⏱️ {m:02d}:{s:02d}")
+                time_str = f"{m:02d}:{s:02d}"
+            self.lbl_timer.setText(f"⏱️ {time_str}")
+            self.mini_timer_lbl.setText(time_str)
+            if self.is_mini_mode:
+                self._update_mini_geometry()
+            self.timer_ticked.emit(self.elapsed_seconds)
 
     def reset_timer(self):
         self.elapsed_seconds = 0
         self.lbl_timer.setText("⏱️ 00:00")
+        self.mini_timer_lbl.setText("00:00")
+        if self.is_mini_mode:
+            self._update_mini_geometry()
 
     def _on_rec_stop_clicked(self):
         if not self.btn_rec_stop.isEnabled():
@@ -808,24 +1042,21 @@ class MeetingWindow(QWidget):
         self.finalize_meeting_requested.emit()
 
     def _open_glossary_dialog(self):
-        current = self.config.get("custom_glossary", "")
-        prompt = (
-            "Ingresa términos técnicos, acrónimos o nombres propios separados por coma\n"
-            "(ej. acelerómetro, PCB, LiPo, PMIC, firmware, kilohertz, nombres del equipo...):"
+        dlg = GlossaryDialog(
+            manager=self.glossary_manager,
+            theme_key=self.config.get("theme", "dark_carbon"),
         )
-        text, ok = QInputDialog.getMultiLineText(
-            self,
-            "Glosario Técnico Personalizado",
-            prompt,
-            current
-        )
-        if ok:
-            cleaned = text.strip()
-            self.config["custom_glossary"] = cleaned
-            save_config(self.config)
-            self.glossary_changed.emit(cleaned)
-            count = len([w for w in cleaned.replace("\n", ",").split(",") if w.strip()])
-            self.show_status_message(f"📖 Glosario ({count})")
+
+        def _on_lib_changed():
+            terms_str = self.glossary_manager.get_all_terms_string()
+            self.glossary_changed.emit(terms_str)
+            _, active = self.glossary_manager.get_counts()
+            self.show_status_message(f"📖 Glosario ({active})")
+
+        dlg.library_changed.connect(_on_lib_changed)
+        dlg.exec()
+        _, active = self.glossary_manager.get_counts()
+        self.show_status_message(f"📖 Glosario ({active})")
 
     def _set_refine_model_size(self, model_key: str):
         self.config["refine_model_size"] = model_key
@@ -836,10 +1067,16 @@ class MeetingWindow(QWidget):
     def _show_more_menu(self):
         menu = QMenu(self)
 
-        # 1. Control rápido de micrófono
+        # 1. Control rápido de micrófono y vistas
         mic_label = "🎙️ Reactivar Micrófono del PC" if self.is_mic_muted else "🔇 Silenciar Micrófono del PC"
         act_mic = menu.addAction(mic_label)
         act_mic.triggered.connect(self._on_mic_mute_clicked)
+
+        act_mini = menu.addAction("🔹 Encoger a Vista Miniatura")
+        act_mini.triggered.connect(lambda: self.set_mini_mode(True))
+
+        act_incog = menu.addAction("🕶️ Modo Incógnito (Ocultar barra)")
+        act_incog.triggered.connect(self._on_incognito_clicked)
 
         menu.addSeparator()
 
@@ -863,7 +1100,7 @@ class MeetingWindow(QWidget):
         act_refine.setEnabled(can_refine)
         act_refine.triggered.connect(self.refine_transcript_requested.emit)
 
-        act_glossary = menu.addAction("📖 Glosario Técnico (Términos / Nombres)...")
+        act_glossary = menu.addAction("📖 Biblioteca de Glosario (Agregar / Importar / Exportar)...")
         act_glossary.triggered.connect(self._open_glossary_dialog)
 
         refine_menu = menu.addMenu("🔬 Modelo de Refinamiento")
@@ -1027,6 +1264,9 @@ class MeetingWindow(QWidget):
                 color: #52525b;
             }}
         """)
+        self.mini_timer_lbl.setStyleSheet(
+            f"color: {t.get('text_main', '#f4f4f5')}; font-size: 11px; font-weight: 700; font-family: monospace;"
+        )
         self._refresh_mic_mute_button()
         self._refresh_static_icons()
         self.stop_confirm_popup.apply_theme(t)
@@ -1039,9 +1279,10 @@ class MeetingWindow(QWidget):
             save_config(self.config)
 
     def set_audio_level(self, level: float):
-        """Alimenta la onda de audio reactiva en la cápsula compacta."""
+        """Alimenta la onda de audio reactiva y el punto verde de vista miniatura."""
         if self.recording_state == RecordingState.RECORDING and not self.is_paused:
             self.audio_wave.set_level(level)
+            self.mini_pulse_dot.set_level(level)
 
     # Gestión de arrastre de la cápsula
     def start_drag(self, global_pos: QPoint):
@@ -1056,5 +1297,7 @@ class MeetingWindow(QWidget):
         self._is_dragging = False
         self.config["window_pos_x"] = self.pos().x()
         self.config["window_pos_y"] = self.pos().y()
-        self.config["window_width"] = self.width()
+        if not self.is_mini_mode:
+            self._expanded_width = max(500, min(760, self.width()))
+            self.config["window_width"] = self._expanded_width
         save_config(self.config)
