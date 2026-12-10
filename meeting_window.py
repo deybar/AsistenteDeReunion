@@ -398,6 +398,8 @@ class MeetingWindow(QWidget):
     refine_transcript_requested = pyqtSignal()
     glossary_changed = pyqtSignal(str)
     refine_model_changed = pyqtSignal(str)
+    rename_speakers_requested = pyqtSignal()
+    audio_compression_changed = pyqtSignal(str)
 
     audio_mode_changed = pyqtSignal(str)   # "mixed", "loopback", "microphone"
     new_session_requested = pyqtSignal()
@@ -1064,6 +1066,17 @@ class MeetingWindow(QWidget):
         self.refine_model_changed.emit(model_key)
         self.show_status_message(f"🔬 Refinado: {model_key}")
 
+    def _set_audio_compression(self, fmt: str):
+        fmt_clean = (fmt or "none").strip().lower()
+        self.config["audio_compression"] = fmt_clean
+        save_config(self.config)
+        self.audio_compression_changed.emit(fmt_clean)
+        self.show_status_message(f"🗜️ Audio: {fmt_clean.upper()}")
+
+    def _set_delete_wav_after_compression(self, enabled: bool):
+        self.config["delete_wav_after_compression"] = bool(enabled)
+        save_config(self.config)
+
     def _show_more_menu(self):
         menu = QMenu(self)
 
@@ -1102,6 +1115,26 @@ class MeetingWindow(QWidget):
 
         act_glossary = menu.addAction("📖 Biblioteca de Glosario (Agregar / Importar / Exportar)...")
         act_glossary.triggered.connect(self._open_glossary_dialog)
+
+        act_rename_spk = menu.addAction("👥 Renombrar Participantes...")
+        act_rename_spk.triggered.connect(self.rename_speakers_requested.emit)
+
+        comp_menu = menu.addMenu("🗜️ Compresión de Audio")
+        curr_comp = str(self.config.get("audio_compression", "none") or "none").lower()
+        comp_options = [
+            ("none", "Sin compresión (.wav)"),
+            ("flac", "FLAC sin pérdida (.flac)"),
+            ("opus", "Opus alta compresión (.opus)"),
+        ]
+        for ck, clabel in comp_options:
+            prefix = "✓ " if ck == curr_comp else "   "
+            act_c = comp_menu.addAction(f"{prefix}{clabel}")
+            act_c.triggered.connect(lambda checked, fmt=ck: self._set_audio_compression(fmt))
+        comp_menu.addSeparator()
+        act_del_wav = comp_menu.addAction("Eliminar .wav original tras comprimir")
+        act_del_wav.setCheckable(True)
+        act_del_wav.setChecked(bool(self.config.get("delete_wav_after_compression", False)))
+        act_del_wav.toggled.connect(self._set_delete_wav_after_compression)
 
         refine_menu = menu.addMenu("🔬 Modelo de Refinamiento")
         curr_ref_model = self.config.get("refine_model_size", "small")
