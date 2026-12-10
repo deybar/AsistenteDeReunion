@@ -239,13 +239,13 @@ class GlossaryDialog(QDialog):
     def _apply_theme(self):
         t = self.theme_data
         bg = t.get("card_bg", "#121214")
-        fg = t.get("text_main", "#f4f4f5")
-        muted = t.get("text_muted", "#a1a1aa")
-        accent = t.get("text_accent", "#38bdf8")
+        fg = t.get("text_main") or t.get("text_primary") or "#f4f4f5"
+        muted = t.get("text_muted") or t.get("text_secondary") or "#a1a1aa"
+        accent = t.get("text_accent") or t.get("badge_text") or "#38bdf8"
         border = t.get("border", "#27272a")
-        btn_bg = t.get("btn_bg", "#18181b")
-        btn_hover = t.get("btn_bg_hover", "#27272a")
-        btn_border = t.get("btn_border", "#3f3f46")
+        btn_bg = t.get("btn_bg") or t.get("header_bg") or "#18181b"
+        btn_hover = t.get("btn_bg_hover") or t.get("btn_hover") or "#27272a"
+        btn_border = t.get("btn_border") or t.get("border") or "#3f3f46"
 
         self.setStyleSheet(f"""
             QDialog {{

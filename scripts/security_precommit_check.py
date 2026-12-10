@@ -50,6 +50,7 @@ ALLOWED_EXACT_NAMES = frozenset({
 
 LOG_ROTATION_RE = re.compile(r"\.log\.\d+$", re.IGNORECASE)
 ENV_FILE_RE = re.compile(r"^\.env\..+$", re.IGNORECASE)
+GLOSSARY_PERSONAL_RE = re.compile(r"^(?:biblioteca|glosario)_.*\.json$", re.IGNORECASE)
 
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("Clave privada PEM/OpenSSH", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
@@ -87,9 +88,9 @@ def check_path_rules(rel_path: str) -> List[str]:
     if lower_name in ALLOWED_EXACT_NAMES:
         return reasons
 
-    # 1. Nombres exactos prohibidos (config.json, .env, .env.*)
-    if lower_name in FORBIDDEN_FILENAMES or ENV_FILE_RE.match(lower_name):
-        reasons.append(f"Archivo de configuración/secretos locales prohibido: '{norm}'")
+    # 1. Nombres exactos prohibidos (config.json, .env, .env.*, biblioteca_*.json, glosario_*.json)
+    if lower_name in FORBIDDEN_FILENAMES or ENV_FILE_RE.match(lower_name) or GLOSSARY_PERSONAL_RE.match(lower_name):
+        reasons.append(f"Archivo de configuración/secretos/glosario personal prohibido: '{norm}'")
 
     # 2. Extensiones prohibidas o logs rotados (*.log.1, *.log.2)
     ext = Path(lower_name).suffix

@@ -17,10 +17,21 @@ from typing import Dict, Any, List, Optional, Tuple
 
 
 def get_glossary_data_dir() -> str:
-    """Devuelve el directorio externo al repositorio donde viven las bibliotecas locales."""
+    """Devuelve el directorio externo compartido de la Suite donde viven las bibliotecas locales."""
     base_dir = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    data_dir = os.path.join(base_dir, "SuiteIALocal", "asistente_reunion")
+    suite_dir = os.path.join(base_dir, "SuiteIALocal")
+    data_dir = os.path.join(suite_dir, "glosario")
     os.makedirs(data_dir, exist_ok=True)
+
+    # Migración automática transparente desde ubicación anterior específica de AsistenteDeReunion
+    new_lib = os.path.join(data_dir, "biblioteca_glosario.json")
+    legacy_lib = os.path.join(suite_dir, "asistente_reunion", "biblioteca_glosario.json")
+    if not os.path.exists(new_lib) and os.path.exists(legacy_lib):
+        try:
+            import shutil
+            shutil.copy2(legacy_lib, new_lib)
+        except Exception:
+            pass
     return data_dir
 
 
