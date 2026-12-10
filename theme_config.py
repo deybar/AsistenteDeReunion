@@ -113,6 +113,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "language": "es",                  # "es", "auto", "en"
     "audio_mode": "mixed",             # "mixed" (PC + Mic), "loopback" (solo PC), "microphone" (solo Mic)
     "mic_muted": False,                # Control rápido de silencio del micrófono del PC
+    "offline_diarization_enabled": True,  # Diarización neuronal offline CAM++ al finalizar reunión
+    "diarization_threshold": 0.58,     # Umbral de distancia coseno para separar hablantes remotos
+    "consolidate_transcript": True,    # Unir turnos consecutivos del mismo hablante en párrafos continuos
     "loopback_device_index": None,
     "mic_device_index": None,
     "user_label": "Tú",               # Etiqueta para el micrófono del usuario
@@ -120,7 +123,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_extract_summary": True,      # Activar agente al finalizar sesión
     "post_process_llm": True,          # Pulido post-reunión con LLM tras retranscripción
     "refine_model_size": "small",      # "small", "medium", "large-v3-turbo"
-    "custom_glossary": "",             # Términos técnicos / nombres propios separados por coma
+    "custom_glossary": "",             # Legacy; migrado a biblioteca externa fuera del repo
+    "glossary_library_path": "",       # Vacío = %LOCALAPPDATA%\\SuiteIALocal\\glosario\\biblioteca_glosario.json
     "ollama_enabled": True,            # Si Ollama está disponible, usarlo opcionalmente
     "ollama_model": "qwen2.5:3b",      # Modelo ligero y preciso para Ollama
     "ollama_url": "http://localhost:11434",

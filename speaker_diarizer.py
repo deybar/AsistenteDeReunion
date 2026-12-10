@@ -9,8 +9,32 @@ Capacidades:
    con inercia temporal para no dividir a un mismo locutor en decenas de perfiles falsos.
 """
 
+import os
+import wave
+import logging
+import threading
+import urllib.request
 import numpy as np
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Any
+from scipy import signal as scipy_signal
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import pdist
+
+_log = logging.getLogger(__name__)
+
+CAMPP_MODEL_NAME = "wespeaker_en_voxceleb_CAM++_LM.onnx"
+CAMPP_MODEL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx"
+)
+_MIN_VALID_MODEL_BYTES = 1_000_000
+
+
+def get_diarization_cache_dir() -> str:
+    """Devuelve la ruta de caché local fuera del repositorio para modelos de diarización."""
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "asistente_reunion", "diarization")
+    os.makedirs(cache_dir, exist_ok=True)
+    return cache_dir
 
 
 class MeetingSpeakerDiarizer:
@@ -371,3 +395,384 @@ class MeetingSpeakerDiarizer:
 
 # Alias semántico para uso en refinamiento post-reunión
 AcousticSpeakerDiarizer = MeetingSpeakerDiarizer
+
+
+class OfflineNeuralDiarizer:
+    """
+    Motor de Diarización Neuronal Offline post-sesión (100% CPU, sin tokens):
+    - Extrae embeddings de hablante (512 dims) mediante `wespeaker_en_voxceleb_CAM++_LM.onnx`
+      con `sherpa_onnx.SpeakerEmbeddingExtractor`.
+    - Agrupa hablantes mediante clustering aglomerativo jerárquico (distancia coseno + average linkage),
+      anclado en segmentos claros (`>= min_anchor_sec`), con absorción de micro-clusters,
+      asignación temporal de segmentos cortos y suavizado anti-parpadeo A-B-A.
+    - Incluye fallback automático a `MeetingSpeakerDiarizer.extract_voiceprint` si `sherpa_onnx`
+      no está disponible o no se puede descargar/cargar el modelo ONNX.
+    """
+
+    def __init__(
+        self,
+        distance_threshold: float = 0.58,
+        min_anchor_sec: float = 1.6,
+        num_threads: int = 4,
+        auto_download: bool = True,
+        model_path: Optional[str] = None,
+    ):
+        self.distance_threshold = float(distance_threshold)
+        self.min_anchor_sec = float(min_anchor_sec)
+        self.num_threads = max(1, int(num_threads))
+        self.auto_download = bool(auto_download)
+        self.model_path = model_path or os.path.join(get_diarization_cache_dir(), CAMPP_MODEL_NAME)
+
+        self._extractor: Any = None
+        self._extractor_lock = threading.Lock()
+        self._extractor_failed = False
+        self._fallback_diarizer: Optional[MeetingSpeakerDiarizer] = None
+
+    def _ensure_model_file(self) -> Optional[str]:
+        if os.path.exists(self.model_path) and os.path.getsize(self.model_path) >= _MIN_VALID_MODEL_BYTES:
+            return self.model_path
+        if not self.auto_download:
+            return None
+
+        os.makedirs(os.path.dirname(self.model_path), exist_ok=True)
+        tmp_path = f"{self.model_path}.tmp"
+        try:
+            _log.info("Descargando modelo neuronal de diarización (%s)...", CAMPP_MODEL_NAME)
+            urllib.request.urlretrieve(CAMPP_MODEL_URL, tmp_path)
+            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) >= _MIN_VALID_MODEL_BYTES:
+                os.replace(tmp_path, self.model_path)
+                _log.info("Modelo CAM++_LM guardado en caché: %s", self.model_path)
+                return self.model_path
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception as e:
+            _log.warning("No se pudo descargar %s (se usará fallback acústico): %s", CAMPP_MODEL_NAME, e)
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        return None
+
+    def _get_extractor(self) -> Any:
+        if self._extractor is not None:
+            return self._extractor
+        if self._extractor_failed:
+            return None
+
+        with self._extractor_lock:
+            if self._extractor is not None:
+                return self._extractor
+            if self._extractor_failed:
+                return None
+            try:
+                import sherpa_onnx  # type: ignore
+
+                model_file = self._ensure_model_file()
+                if not model_file:
+                    self._extractor_failed = True
+                    return None
+
+                cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                    model=model_file,
+                    num_threads=self.num_threads,
+                    debug=False,
+                    provider="cpu",
+                )
+                self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+                return self._extractor
+            except Exception as e:
+                _log.warning("No se pudo inicializar sherpa_onnx.SpeakerEmbeddingExtractor: %s", e)
+                self._extractor_failed = True
+                return None
+
+    def extract_embedding(self, audio: np.ndarray, sample_rate: int = 16000) -> Optional[np.ndarray]:
+        """Extrae un embedding L2-normalizado de 512 dims (o fallback 44 dims si ONNX no está disponible)."""
+        if audio is None or len(audio) < int(0.25 * sample_rate):
+            return None
+
+        samples = np.asarray(audio, dtype=np.float32)
+        if samples.ndim > 1:
+            samples = np.mean(samples, axis=1)
+        rms = float(np.sqrt(np.mean(samples ** 2)))
+        if rms < 1e-4:
+            return None
+
+        if sample_rate != 16000:
+            gcd = int(np.gcd(sample_rate, 16000))
+            samples = scipy_signal.resample_poly(samples, 16000 // gcd, sample_rate // gcd).astype(np.float32)
+            sample_rate = 16000
+
+        # Limitar a máximo 8s activos para acelerar y estabilizar segmentos largos
+        max_len = int(8.0 * sample_rate)
+        if len(samples) > max_len:
+            samples = samples[:max_len]
+        samples = np.ascontiguousarray(samples, dtype=np.float32)
+
+        extractor = self._get_extractor()
+        if extractor is not None:
+            try:
+                with self._extractor_lock:
+                    stream = extractor.create_stream()
+                    stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
+                    stream.input_finished()
+                    if extractor.is_ready(stream):
+                        vec = np.asarray(extractor.compute(stream), dtype=np.float32)
+                        norm = float(np.linalg.norm(vec))
+                        if norm > 1e-6:
+                            return (vec / norm).astype(np.float32)
+            except Exception as e:
+                _log.debug("Fallo extrayendo embedding CAM++: %s", e)
+
+        if self._fallback_diarizer is None:
+            self._fallback_diarizer = MeetingSpeakerDiarizer()
+        return self._fallback_diarizer.extract_voiceprint(samples, sample_rate=sample_rate)
+
+    @staticmethod
+    def cluster_embeddings(
+        embeddings: List[Optional[np.ndarray]],
+        durations: List[float],
+        gaps: List[float],
+        distance_threshold: float = 0.58,
+        min_anchor_sec: float = 1.6,
+    ) -> List[int]:
+        """
+        Agrupa una secuencia cronológica de embeddings en IDs de hablante (1..K)
+        en estricto orden de primera aparición:
+        1. Clustering jerárquico aglomerativo sobre segmentos ancla (>= min_anchor_sec).
+        2. Absorción de micro-clusters (1 solo clip < 4.5s) cuando existen >= 2 hablantes principales.
+        3. Asignación de segmentos cortos / sin embedding con bono de continuidad (+0.10 si gap <= 1.0s).
+        4. Suavizado anti-parpadeo A-B-A en turnos cortos (< 1.8s) rodeados del mismo hablante.
+        """
+        n = len(embeddings)
+        if n == 0:
+            return []
+        if n == 1:
+            return [1]
+
+        valid_indices = [i for i, e in enumerate(embeddings) if e is not None]
+        if not valid_indices:
+            return [1] * n
+
+        anchor_indices = [i for i in valid_indices if durations[i] >= min_anchor_sec]
+        if len(anchor_indices) < 2:
+            anchor_indices = valid_indices
+
+        if len(anchor_indices) == 1:
+            raw_anchor_labels = np.array([1], dtype=int)
+        else:
+            E_anchor = np.stack([embeddings[i] for i in anchor_indices]).astype(np.float32)
+            # Evitar NaNs si algún vector tiene norma cero
+            norms = np.linalg.norm(E_anchor, axis=1, keepdims=True)
+            E_anchor = E_anchor / np.maximum(norms, 1e-6)
+            dists = pdist(E_anchor, metric="cosine")
+            dists = np.nan_to_num(dists, nan=1.0, posinf=1.0, neginf=0.0)
+            dists = np.clip(dists, 0.0, 2.0)
+            Z = linkage(dists, method="average")
+            raw_anchor_labels = fcluster(Z, t=distance_threshold, criterion="distance")
+
+        # Estadísticas por cluster de anclas
+        clusters: Dict[int, Dict[str, Any]] = {}
+        for pos, seg_idx in enumerate(anchor_indices):
+            cid = int(raw_anchor_labels[pos])
+            if cid not in clusters:
+                clusters[cid] = {"indices": [], "dur": 0.0, "vecs": []}
+            clusters[cid]["indices"].append(seg_idx)
+            clusters[cid]["dur"] += float(durations[seg_idx])
+            clusters[cid]["vecs"].append(embeddings[seg_idx])
+
+        def _compute_centroid(vecs: List[np.ndarray]) -> np.ndarray:
+            c = np.mean(np.stack(vecs), axis=0).astype(np.float32)
+            cn = float(np.linalg.norm(c))
+            return (c / cn) if cn > 1e-6 else c
+
+        for cdata in clusters.values():
+            cdata["centroid"] = _compute_centroid(cdata["vecs"])
+
+        # Absorber micro-clusters aislados cuando hay >= 2 hablantes principales
+        major_ids = [
+            cid for cid, cdata in clusters.items()
+            if len(cdata["indices"]) >= 2 or cdata["dur"] >= 5.0
+        ]
+        if len(major_ids) >= 2:
+            micro_ids = [
+                cid for cid, cdata in list(clusters.items())
+                if len(cdata["indices"]) == 1 and cdata["dur"] < 4.5
+            ]
+            for m_cid in micro_ids:
+                m_data = clusters.get(m_cid)
+                if not m_data:
+                    continue
+                m_cent = m_data["centroid"]
+                best_major = None
+                best_sim = -1.0
+                for maj_id in major_ids:
+                    sim = float(np.dot(m_cent, clusters[maj_id]["centroid"]))
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_major = maj_id
+                if best_major is not None and best_sim >= 0.28:
+                    clusters[best_major]["indices"].extend(m_data["indices"])
+                    clusters[best_major]["dur"] += m_data["dur"]
+                    clusters[best_major]["vecs"].extend(m_data["vecs"])
+                    clusters[best_major]["centroid"] = _compute_centroid(clusters[best_major]["vecs"])
+                    del clusters[m_cid]
+
+        # Asignar todas las anclas consolidadas
+        assigned: List[Optional[int]] = [None] * n
+        for cid, cdata in clusters.items():
+            for seg_idx in cdata["indices"]:
+                assigned[seg_idx] = cid
+
+        # Asignar segmentos no-ancla o sin embedding
+        centroids = {cid: cdata["centroid"] for cid, cdata in clusters.items()}
+        prev_cid: Optional[int] = None
+        for i in range(n):
+            if assigned[i] is not None:
+                prev_cid = assigned[i]
+                continue
+            vec = embeddings[i]
+            if vec is not None and centroids:
+                best_cid = None
+                best_score = -2.0
+                for cid, cent in centroids.items():
+                    score = float(np.dot(vec, cent))
+                    if prev_cid == cid and gaps[i] <= 1.0:
+                        score += 0.10
+                    if score > best_score:
+                        best_score = score
+                        best_cid = cid
+                assigned[i] = best_cid
+                prev_cid = best_cid
+            elif prev_cid is not None:
+                assigned[i] = prev_cid
+
+        # Rellenar el inicio si los primeros no tenían embedding
+        first_valid = next((c for c in assigned if c is not None), 1)
+        final_cids: List[int] = [c if c is not None else first_valid for c in assigned]
+
+        # Suavizado anti-parpadeo A-B-A para turnos breves (< 1.8s) pegados a un mismo hablante
+        for i in range(1, n - 1):
+            if (
+                durations[i] < 1.8
+                and final_cids[i - 1] == final_cids[i + 1]
+                and final_cids[i] != final_cids[i - 1]
+                and gaps[i] <= 1.0
+                and gaps[i + 1] <= 1.0
+            ):
+                final_cids[i] = final_cids[i - 1]
+
+        # Renumerar clusters en orden de primera aparición (1, 2, 3...)
+        remap: Dict[int, int] = {}
+        renumbered: List[int] = []
+        for cid in final_cids:
+            if cid not in remap:
+                remap[cid] = len(remap) + 1
+            renumbered.append(remap[cid])
+        return renumbered
+
+    def diarize_entries_with_audio(
+        self,
+        entries: List[Dict[str, Any]],
+        pc_audio: np.ndarray,
+        sample_rate: int = 16000,
+        source_filter: str = "pc",
+        label_prefix: str = "Participante",
+    ) -> List[Dict[str, Any]]:
+        """
+        Re-etiqueta únicamente las entradas cuyo `source == source_filter` (por defecto `"pc"`),
+        preservando intactas las entradas locales (`source == "mic"`).
+        """
+        updated = [dict(e) for e in (entries or [])]
+        target_indices = [
+            idx for idx, e in enumerate(updated)
+            if (e.get("source") or "pc") == source_filter
+        ]
+        if not target_indices or pc_audio is None or len(pc_audio) == 0:
+            return updated
+
+        if len(target_indices) == 1:
+            updated[target_indices[0]]["speaker"] = f"{label_prefix} 1"
+            return updated
+
+        total_audio_sec = len(pc_audio) / float(sample_rate)
+        embeddings: List[Optional[np.ndarray]] = []
+        durations: List[float] = []
+        gaps: List[float] = []
+        prev_end = 0.0
+
+        for pos, idx in enumerate(target_indices):
+            e = updated[idx]
+            s_sec = max(0.0, float(e.get("start_sec", e.get("start", 0.0)) or 0.0))
+            e_sec = max(s_sec, float(e.get("end_sec", e.get("end", s_sec)) or s_sec))
+            dur = max(0.0, e_sec - s_sec)
+            gap = max(0.0, s_sec - prev_end) if pos > 0 else 0.0
+            prev_end = max(prev_end, e_sec)
+
+            s_idx = int(min(total_audio_sec, s_sec) * sample_rate)
+            e_idx = int(min(total_audio_sec, e_sec) * sample_rate)
+            clip = pc_audio[s_idx:e_idx] if e_idx > s_idx else np.array([], dtype=np.float32)
+
+            emb = self.extract_embedding(clip, sample_rate=sample_rate)
+            embeddings.append(emb)
+            durations.append(dur)
+            gaps.append(gap)
+
+        speaker_ids = self.cluster_embeddings(
+            embeddings=embeddings,
+            durations=durations,
+            gaps=gaps,
+            distance_threshold=self.distance_threshold,
+            min_anchor_sec=self.min_anchor_sec,
+        )
+
+        for idx, spk_num in zip(target_indices, speaker_ids):
+            updated[idx]["speaker"] = f"{label_prefix} {spk_num}"
+
+        return updated
+
+    def diarize_entries_from_wav(
+        self,
+        entries: List[Dict[str, Any]],
+        wav_path: str,
+        channel: int = 0,
+        source_filter: str = "pc",
+        label_prefix: str = "Participante",
+    ) -> List[Dict[str, Any]]:
+        """Lee un canal del archivo WAV de la sesión y re-etiqueta los hablantes de forma offline."""
+        if not wav_path or not os.path.exists(wav_path) or os.path.getsize(wav_path) <= 44:
+            return [dict(e) for e in (entries or [])]
+
+        with wave.open(wav_path, "rb") as wf:
+            n_channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            file_sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw_bytes = wf.readframes(n_frames)
+
+        if n_frames == 0 or not raw_bytes:
+            return [dict(e) for e in (entries or [])]
+
+        if sample_width == 4:
+            samples = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+        if n_channels >= 2:
+            ch_idx = min(max(0, channel), n_channels - 1)
+            chan_audio = samples.reshape(-1, n_channels)[:, ch_idx]
+        else:
+            chan_audio = samples
+
+        if file_sr != 16000 and len(chan_audio) > 0:
+            gcd = int(np.gcd(file_sr, 16000))
+            chan_audio = scipy_signal.resample_poly(chan_audio, 16000 // gcd, file_sr // gcd).astype(np.float32)
+            file_sr = 16000
+
+        return self.diarize_entries_with_audio(
+            entries=entries,
+            pc_audio=chan_audio,
+            sample_rate=file_sr,
+            source_filter=source_filter,
+            label_prefix=label_prefix,
+        )

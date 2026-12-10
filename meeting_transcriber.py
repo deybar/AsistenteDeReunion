@@ -20,7 +20,7 @@ from scipy import signal as scipy_signal
 from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model
 
-from speaker_diarizer import MeetingSpeakerDiarizer, AcousticSpeakerDiarizer
+from speaker_diarizer import MeetingSpeakerDiarizer, AcousticSpeakerDiarizer, OfflineNeuralDiarizer
 from transcript_manager import TranscriptManager
 
 _log = logging.getLogger(__name__)
@@ -29,9 +29,11 @@ _log = logging.getLogger(__name__)
 LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     "high_accuracy": {
         "name": "🎯 Alta Precisión en Paralelo (Recomendado)",
-        "min_speech": 4.0,       # Acumula frases completas (>=4s) antes de cortar en pausa
-        "max_speech": 22.0,      # Bloques largos de hasta 22s con contexto completo
-        "pause_trigger": 1.15,   # Solo corta ante pausas naturales reales (>=1.15s)
+        "min_speech": 4.0,        # Acumula frases completas (>=4s) antes de cortar en pausa corta
+        "min_valid_speech": 0.45, # Mínimo para considerar habla real y no descartar intervenciones cortas
+        "short_flush_pause": 1.55,# Pausa prolongada tras frase corta (<4s) -> transcribir en vez de borrar
+        "max_speech": 22.0,       # Bloques largos de hasta 22s con contexto completo
+        "pause_trigger": 1.15,    # Solo corta ante pausas naturales reales (>=1.15s)
         "silence_rms": 0.008,
         "beam_size": 5,
         "best_of": 5,
@@ -41,6 +43,8 @@ LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     "ultra_fast": {
         "name": "⚡ Ultra-Rápido (~1.5s)",
         "min_speech": 0.55,      # 550 ms mínimo de habla neuronal
+        "min_valid_speech": 0.40,
+        "short_flush_pause": 0.85,
         "max_speech": 6.0,       # Ventana máxima antes de buscar valle entre palabras
         "pause_trigger": 0.42,   # 420 ms de pausa natural disparan transcripción
         "silence_rms": 0.008     # Umbral fallback solo para tests sintéticos sin modelo
@@ -48,6 +52,8 @@ LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     "balanced": {
         "name": "⚖️ Equilibrado (~2.5s)",
         "min_speech": 0.90,
+        "min_valid_speech": 0.45,
+        "short_flush_pause": 1.05,
         "max_speech": 8.5,
         "pause_trigger": 0.55,
         "silence_rms": 0.008
@@ -55,6 +61,8 @@ LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     "extended": {
         "name": "📖 Frases Largas (~4s)",
         "min_speech": 1.00,
+        "min_valid_speech": 0.45,
+        "short_flush_pause": 1.15,
         "max_speech": 10.0,
         "pause_trigger": 0.60,
         "silence_rms": 0.009
@@ -107,7 +115,10 @@ class LiveMeetingTranscriber:
         logger: Optional[TranscriptManager] = None,
         shared_whisper_model: Optional[WhisperModel] = None,
         shared_vad_model: Optional[Any] = None,
-        shared_model_lock: Optional[threading.Lock] = None
+        shared_model_lock: Optional[threading.Lock] = None,
+        offline_diarization_enabled: bool = True,
+        diarization_threshold: float = 0.58,
+        glossary_manager: Optional[Any] = None,
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
@@ -122,6 +133,9 @@ class LiveMeetingTranscriber:
         self.whisper_model: Optional[WhisperModel] = shared_whisper_model
         self._model_lock: threading.Lock = shared_model_lock if shared_model_lock is not None else threading.Lock()
         self.diarizer = MeetingSpeakerDiarizer(user_label=self.user_label)
+        self.offline_diarization_enabled = bool(offline_diarization_enabled)
+        self.diarization_threshold = float(diarization_threshold)
+        self.glossary_manager = glossary_manager
         self.custom_glossary: str = ""
 
         if shared_vad_model is not None:
@@ -167,16 +181,38 @@ class LiveMeetingTranscriber:
         """Configura un glosario opcional de términos técnicos y nombres propios para el prompt ASR."""
         self.custom_glossary = (glossary_text or "").strip()
 
+    def set_glossary_manager(self, manager: Optional[Any]):
+        """Asigna o actualiza la referencia al gestor de biblioteca externa de glosario."""
+        self.glossary_manager = manager
+
+    def _get_effective_prompt_glossary(self) -> str:
+        if self.glossary_manager is not None:
+            terms = self.glossary_manager.build_asr_prompt_terms(max_chars=520, max_terms=55)
+            if terms:
+                return terms
+        return self.custom_glossary
+
+    def _get_hotwords(self) -> Optional[str]:
+        if self.glossary_manager is not None:
+            return self.glossary_manager.build_hotwords_string(max_chars=400, max_terms=45)
+        return None
+
+    def _apply_glossary_postprocess(self, text: str) -> str:
+        if self.glossary_manager is not None and text:
+            return self.glossary_manager.apply_alias_corrections(text)
+        return text
+
     def _build_initial_prompt(self, prev_ctx: str = "") -> str:
         """Construye un initial_prompt neutro y configurable sin sesgos de dominio hardcodeados."""
+        effective_glossary = self._get_effective_prompt_glossary()
         if self.language == "en":
             base = "Accurate transcription of a professional meeting in English."
-            if self.custom_glossary:
-                base += f" Technical terms and proper nouns: {self.custom_glossary}"
+            if effective_glossary:
+                base += f" Technical terms and proper nouns: {effective_glossary}"
         else:
             base = "Transcripción precisa de una reunión profesional en español."
-            if self.custom_glossary:
-                base += f" Términos técnicos y nombres propios: {self.custom_glossary}"
+            if effective_glossary:
+                base += f" Términos técnicos y nombres propios: {effective_glossary}"
         if prev_ctx:
             return f"{base} {prev_ctx}".strip()
         return base
@@ -408,7 +444,10 @@ class LiveMeetingTranscriber:
             logger=transcript_manager,
             shared_whisper_model=self.whisper_model,
             shared_vad_model=self.vad_model,
-            shared_model_lock=self._model_lock
+            shared_model_lock=self._model_lock,
+            offline_diarization_enabled=self.offline_diarization_enabled,
+            diarization_threshold=self.diarization_threshold,
+            glossary_manager=self.glossary_manager,
         )
         session_tx.is_model_loaded = self.is_model_loaded
         session_tx.custom_glossary = self.custom_glossary
@@ -421,16 +460,43 @@ class LiveMeetingTranscriber:
     ) -> threading.Thread:
         """
         Finaliza en segundo plano todo el audio pendiente de esta sesión sin bloquear la UI
-        ni impedir iniciar una nueva reunión. Al terminar consolida .md/.txt/.json y llama a on_complete.
+        ni impedir iniciar una nueva reunión. Aplica diarización neuronal offline sobre el WAV
+        cuando está habilitada, consolida párrafos continuos y genera .md/.txt/.json.
         """
         def _bg_finalize():
             try:
                 self.flush_and_stop(timeout=3600.0)
                 result: Dict[str, Any] = {}
                 if self.logger is not None:
+                    wav_path = (audio_meta or {}).get("filepath") or self.logger.get_current_wav_path()
+                    entries = self.logger.get_entries()
+                    has_pc = any((e.get("source") or "pc") == "pc" for e in entries)
+                    if (
+                        self.offline_diarization_enabled
+                        and has_pc
+                        and wav_path
+                        and os.path.exists(wav_path)
+                        and os.path.getsize(wav_path) > 44
+                    ):
+                        try:
+                            neural_diarizer = OfflineNeuralDiarizer(
+                                distance_threshold=self.diarization_threshold,
+                            )
+                            diarized_entries = neural_diarizer.diarize_entries_from_wav(
+                                entries=entries,
+                                wav_path=wav_path,
+                                channel=0,
+                                source_filter="pc",
+                                label_prefix="Participante",
+                            )
+                            self.logger.update_entries_in_memory(diarized_entries)
+                        except Exception as d_err:
+                            _log.warning("Diarización neuronal offline omitida por error: %s", d_err)
+
                     result = self.logger.finalize_transcription(
                         audio_metadata=audio_meta,
-                        deduplicate_echoes=True
+                        deduplicate_echoes=True,
+                        consolidate=True,
                     )
                 result["audio_meta"] = audio_meta or {}
                 result["duration_formatted"] = (audio_meta or {}).get("duration_formatted", "")
@@ -512,6 +578,8 @@ class LiveMeetingTranscriber:
             preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["ultra_fast"])
             silence_threshold = preset["silence_rms"]
             min_speech = preset["min_speech"]
+            min_valid_speech = float(preset.get("min_valid_speech", min(0.45, min_speech)))
+            short_flush_pause = float(preset.get("short_flush_pause", max(preset["pause_trigger"], 1.55)))
             max_speech = preset["max_speech"]
             pause_trigger = preset["pause_trigger"]
 
@@ -581,7 +649,7 @@ class LiveMeetingTranscriber:
                 if st["buffer"]:
                     st["buffer"].append(chunk)
                     st["silence_dur"] += chunk_duration
-                    if st["speech_dur"] < min_speech and st["silence_dur"] >= pause_trigger:
+                    if st["speech_dur"] < min_valid_speech and st["silence_dur"] >= pause_trigger:
                         st["buffer"].clear()
                         st["speech_dur"] = 0.0
                         st["silence_dur"] = 0.0
@@ -597,6 +665,9 @@ class LiveMeetingTranscriber:
                 elif st["speech_dur"] >= max_speech:
                     should_transcribe = True
                     cut_by_max = True
+            elif st["speech_dur"] >= min_valid_speech and st["silence_dur"] >= short_flush_pause:
+                # Intervención corta válida (< min_speech) seguida de pausa real: transcribir sin descartar
+                should_transcribe = True
 
             if should_transcribe:
                 raw_buffer = np.concatenate(st["buffer"])
@@ -704,6 +775,7 @@ class LiveMeetingTranscriber:
             src_key = "mic" if source_type == "mic" else "pc"
             prev_ctx = self._last_context.get(src_key, "")[-160:]
             prompt_ctx = self._build_initial_prompt(prev_ctx)
+            hotwords = self._get_hotwords()
 
             with self._model_lock:
                 segments_iter, info = self.whisper_model.transcribe(
@@ -712,6 +784,7 @@ class LiveMeetingTranscriber:
                     best_of=best_of,
                     language=target_lang,
                     initial_prompt=prompt_ctx,
+                    hotwords=hotwords,
                     condition_on_previous_text=use_seg_ts,
                     without_timestamps=not use_seg_ts,
                     temperature=0.0,
@@ -728,7 +801,7 @@ class LiveMeetingTranscriber:
                 # Modo Alta Precisión en Paralelo: emitir cada sub-segmento con timestamp y diarización propios
                 prev_sub_end = 0.0
                 for seg in segments:
-                    t = seg.text.strip()
+                    t = self._apply_glossary_postprocess(seg.text.strip())
                     if not t:
                         continue
                     comp_ratio = getattr(seg, "compression_ratio", 1.0)
@@ -833,7 +906,7 @@ class LiveMeetingTranscriber:
             if not text_list:
                 return
 
-            full_text = " ".join(text_list).strip()
+            full_text = self._apply_glossary_postprocess(" ".join(text_list).strip())
             if _is_repetitive_hallucination(full_text):
                 return
             if full_text.lower() == self._last_emitted_text.get(src_key, "").lower():
@@ -963,6 +1036,7 @@ class LiveMeetingTranscriber:
 
         target_lang = None if self.language == "auto" else self.language
         initial_prompt = self._build_initial_prompt()
+        hotwords = self._get_hotwords()
         base_clock = datetime.fromtimestamp(os.path.getmtime(wav_path))
         total_dur_sec = len(pc_audio) / 16000.0
         session_start_clock = base_clock - timedelta(seconds=total_dur_sec)
@@ -990,6 +1064,7 @@ class LiveMeetingTranscriber:
                 beam_size=5,
                 language=target_lang,
                 initial_prompt=initial_prompt,
+                hotwords=hotwords,
                 condition_on_previous_text=True,
                 vad_filter=True,
                 temperature=0.0,
@@ -1005,7 +1080,7 @@ class LiveMeetingTranscriber:
             chan_dur = max(1.0, len(conditioned) / 16000.0)
 
             for seg in segments:
-                txt = seg.text.strip()
+                txt = self._apply_glossary_postprocess(seg.text.strip())
                 if not txt:
                     continue
                 comp_ratio = getattr(seg, "compression_ratio", 1.0)
@@ -1055,12 +1130,26 @@ class LiveMeetingTranscriber:
             return results
 
         if mic_audio is not None:
-            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 60)
-            mic_entries = _transcribe_channel(mic_audio, "mic", 60, 88)
+            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 56)
+            mic_entries = _transcribe_channel(mic_audio, "mic", 56, 82)
         else:
-            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 88)
+            pc_entries = _transcribe_channel(pc_audio, "pc", 20, 82)
 
-        _report(92, "Deduplicando ecos y ordenando línea temporal...")
+        if self.offline_diarization_enabled and pc_entries:
+            _report(85, "Identificando hablantes con modelo neuronal offline...")
+            try:
+                neural_diarizer = OfflineNeuralDiarizer(distance_threshold=self.diarization_threshold)
+                pc_entries = neural_diarizer.diarize_entries_with_audio(
+                    entries=pc_entries,
+                    pc_audio=pc_audio,
+                    sample_rate=16000,
+                    source_filter="pc",
+                    label_prefix="Participante",
+                )
+            except Exception as d_err:
+                _log.warning("Error en diarización neuronal durante refinamiento: %s", d_err)
+
+        _report(92, "Deduplicando ecos y consolidando párrafos...")
         filtered_mic: List[Dict[str, Any]] = []
         for m_seg in mic_entries:
             m_start = m_seg["start_sec"]
@@ -1078,6 +1167,7 @@ class LiveMeetingTranscriber:
 
         combined = pc_entries + filtered_mic
         combined.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
+        combined = TranscriptManager.consolidate_entries(combined)
 
-        _report(100, f"Transcripción refinada completada ({len(combined)} segmentos).")
+        _report(100, f"Transcripción refinada completada ({len(combined)} bloques).")
         return combined

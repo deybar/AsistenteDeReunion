@@ -73,6 +73,22 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [1.4.0] - 2026-12-10
+#### Añadido / Mejorado
+- **Diarización Neuronal Offline Post-Sesión (`speaker_diarizer.py`, `meeting_transcriber.py`, `requirements.txt`):** Integración de `OfflineNeuralDiarizer` con `sherpa-onnx` + `wespeaker_en_voxceleb_CAM++_LM.onnx` (512 dims, cacheado en `%USERPROFILE%\.cache\asistente_reunion\diarization\`), clustering jerárquico aglomerativo por distancia coseno anclado en segmentos claros (`>= 1.6s`), absorción de micro-clusters y suavizado A-B-A. Procesa 13 minutos de reunión en ~23s en CPU sin bloquear la grabación en vivo.
+- **Consolidación de Párrafos Continuos (`transcript_manager.py`):** Nuevo método `TranscriptManager.consolidate_entries()` que agrupa intervenciones consecutivas del mismo hablante con ventana temporal completa `[MM:SS ➔ MM:SS]`, respetando ideas/oraciones completas sin fragmentar a mitad de frase.
+- **Vista Miniatura y Modo Incógnito (`meeting_window.py`, `icons.py`, `main.py`):**
+  - Botón de flecha (`collapse_left`) en lugar de la matriz de 6 puntos para encoger la barra a una vista miniatura (`36px`) con únicamente el punto verde reactivo al hablante (`SpeakerPulseDotWidget`) y el cronómetro sin icono de reloj; un clic la amplía de vuelta.
+  - Botón e icono vectorial `"incognito"` (`Ctrl+Shift+H`) y opción de bandeja para ocultar por completo la barra y suprimir notificaciones durante la grabación, restaurable desde la bandeja del sistema o el Widget Lanzador.
+- **Biblioteca Personal de Glosario Externa Exportable/Importable (`glossary_manager.py`, `glossary_dialog.py`, `meeting_transcriber.py`):**
+  - Gestor `GlossaryManager` que almacena términos, frases y alias fonéticos fuera del repositorio (`%LOCALAPPDATA%\SuiteIALocal\asistente_reunion\biblioteca_glosario.json`), con soporte de alta individual/masiva, activación por término, importación/exportación (`.json`, `.txt`, `.csv` en modo fusionar o reemplazar), alimentación a `initial_prompt` + `hotwords` de Faster-Whisper y corrección post-ASR por alias explícitos.
+  - Paquete externo opcional de inglés técnico instalado aparte en `%LOCALAPPDATA%\SuiteIALocal\asistente_reunion\packs\biblioteca_ingles_tecnico_v1.json` (sin nombres propios ni datos confidenciales) listo para importar cuando el usuario lo decida.
+- **Telemetría de Estado en Vivo hacia Widget (`main.py`):** Publicación atómica en `%LOCALAPPDATA%\SuiteIALocal\status_asistente_reunion.json` del estado de grabación, tiempo transcurrido y modo incógnito.
+
+#### Corregido
+- **Crash al Silenciar/Activar Micrófono (`meeting_window.py`):** Eliminada referencia inválida (`NameError` sobre `t`) y definición duplicada de `ensure_on_screen()` dentro de `set_mic_muted()`, restaurando el toggle seguro del micrófono y la emisión de `mic_mute_toggled`.
+- **Pérdida de Intervenciones Cortas en `high_accuracy` (`meeting_transcriber.py`):** Separación de `min_valid_speech` (`0.45s`) frente a `min_speech` (`4.0s`) con `short_flush_pause` (`1.55s`), evitando que frases cortas (< 4s) seguidas de pausa prolongada fueran descartadas del buffer.
+
 ### [1.3.0] - 2026-12-02
 #### Añadido / Mejorado
 - **Iconos Vectoriales Minimalistas en Trazos (`icons.py`):** Reemplazo de emojis en la cápsula HUD (`mic`/`mic_off`, `record_circle`/`stop_square`/`hourglass`, `pause`/`play`, `sparkles` en Minuta, `grid` de 4 cuadritos en Más opciones y `close`) adaptados automáticamente al tema visual activo.

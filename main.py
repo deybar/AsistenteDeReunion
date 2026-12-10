@@ -10,6 +10,8 @@ Orquestador Principal:
 
 import os
 import sys
+import json
+import time
 import queue
 import logging
 from logging.handlers import RotatingFileHandler
@@ -60,6 +62,7 @@ from transcript_manager import TranscriptManager
 from meeting_agent import MeetingInsightsAgent
 from summary_dialog import MeetingSummaryDialog
 from meeting_window import MeetingWindow, RecordingState
+from glossary_manager import GlossaryManager
 
 SOCKET_NAME = "AsistenteReunion_SingleInstance_2026"
 
@@ -141,6 +144,9 @@ class MeetingAppController:
         self._summary_in_progress: bool = False
         self._pending_bg_jobs: int = 0
         self._bg_threads: List[threading.Thread] = []
+        self.is_incognito: bool = False
+        self._recording_started_epoch: Optional[float] = None
+        self._runtime_status_path = self._get_runtime_status_path()
 
         self.bridge = SignalBridge()
 
@@ -174,6 +180,12 @@ class MeetingAppController:
         )
         self.audio_manager.set_mic_muted(bool(self.config.get("mic_muted", False)))
 
+        # 3b. Biblioteca externa de Glosario (fuera del repositorio)
+        self.glossary_manager = GlossaryManager(
+            self.config.get("glossary_library_path") or None
+        )
+        self.glossary_manager.migrate_legacy_string(self.config.get("custom_glossary", ""))
+
         # 4. Motor base Whisper (mantiene el modelo IA y Silero VAD compartidos bajo lock)
         self.transcriber = LiveMeetingTranscriber(
             audio_queue=self.audio_queue,
@@ -184,17 +196,21 @@ class MeetingAppController:
             user_label=self.config.get("user_label", "Tú"),
             on_transcript_ready=None,
             on_status=self.bridge.status_received.emit,
-            logger=self.transcript_manager
+            logger=self.transcript_manager,
+            offline_diarization_enabled=bool(self.config.get("offline_diarization_enabled", True)),
+            diarization_threshold=float(self.config.get("diarization_threshold", 0.58)),
+            glossary_manager=self.glossary_manager,
         )
 
         # 5. Ventana Flotante Compacta (Cápsula HUD sin texto en vivo)
-        self.window = MeetingWindow(self.config)
+        self.window = MeetingWindow(self.config, glossary_manager=self.glossary_manager)
 
         # 6. Conexión de señales
         self._connect_signals()
 
         # 7. Bandeja del sistema y notificaciones nativas
         self._init_tray_icon()
+        self._publish_runtime_status()
 
     def _connect_signals(self):
         # Señales desde hilos de fondo hacia la UI (Qt Main Thread)
@@ -213,6 +229,8 @@ class MeetingAppController:
         self.window.stop_recording_requested.connect(lambda: self.stop_recording_session(False))
         self.window.toggle_pause_requested.connect(self._on_toggle_pause)
         self.window.mic_mute_toggled.connect(self._on_mic_mute_toggled)
+        self.window.incognito_requested.connect(self.enter_incognito_mode)
+        self.window.timer_ticked.connect(lambda _secs: self._publish_runtime_status())
         self.window.audio_mode_changed.connect(self._on_audio_mode_changed)
         self.window.new_session_requested.connect(self._on_new_session)
         self.window.finalize_meeting_requested.connect(self._on_generate_summary)
@@ -231,6 +249,48 @@ class MeetingAppController:
         self.audio_manager.set_mic_muted(muted)
         logger.info("Micrófono del PC %s.", "SILENCIADO" if muted else "ACTIVO")
         self.window.show_status_message("🔇 Mic silenciado" if muted else "🎙️ Mic activo")
+        self._publish_runtime_status()
+
+    @staticmethod
+    def _get_runtime_status_path() -> str:
+        base_dir = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        status_dir = os.path.join(base_dir, "SuiteIALocal")
+        try:
+            os.makedirs(status_dir, exist_ok=True)
+        except Exception:
+            pass
+        return os.path.join(status_dir, "status_asistente_reunion.json")
+
+    def _publish_runtime_status(self, state_override: Optional[str] = None):
+        """Publica el estado en vivo de grabación para el Widget Lanzador (escritura atómica)."""
+        if not self._runtime_status_path:
+            return
+        state_val = state_override or (
+            self.state.value if isinstance(self.state, RecordingState) else str(self.state)
+        )
+        payload = {
+            "app_id": "asistente_reunion",
+            "state": state_val,
+            "elapsed_seconds": int(getattr(self.window, "elapsed_seconds", 0)),
+            "recording_started_epoch": self._recording_started_epoch,
+            "is_paused": bool(self.state == RecordingState.PAUSED),
+            "is_incognito": bool(self.is_incognito),
+            "is_mic_muted": bool(getattr(self.window, "is_mic_muted", False)),
+            "bg_jobs": int(self._pending_bg_jobs),
+            "pid": os.getpid(),
+            "updated_at": time.time(),
+        }
+        tmp_path = f"{self._runtime_status_path}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, self._runtime_status_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _on_latency_mode_changed(self, mode_key: str):
         self.transcriber.set_latency_mode(mode_key)
@@ -250,11 +310,12 @@ class MeetingAppController:
         )
 
     def _on_glossary_changed(self, glossary_text: str):
-        logger.info("Actualizando glosario técnico personalizado.")
-        self.config["custom_glossary"] = glossary_text
-        save_config(self.config)
+        logger.info("Actualizando biblioteca de glosario técnico.")
+        self.glossary_manager.load()
+        self.transcriber.set_glossary_manager(self.glossary_manager)
         self.transcriber.set_custom_glossary(glossary_text)
         if self.active_session_transcriber is not None:
+            self.active_session_transcriber.set_glossary_manager(self.glossary_manager)
             self.active_session_transcriber.set_custom_glossary(glossary_text)
 
     def _on_refine_model_changed(self, refine_model: str):
@@ -286,8 +347,11 @@ class MeetingAppController:
         self.tray_icon.setToolTip("Asistente de Reunión Local (100% Offline)")
 
         menu = QMenu()
-        act_show = menu.addAction("Mostrar Cápsula Flotante")
+        act_show = menu.addAction("Mostrar Barra / Salir de Incógnito")
         act_show.triggered.connect(self._activate_window)
+
+        act_incog = menu.addAction("🕶️ Modo Incógnito (Ocultar)")
+        act_incog.triggered.connect(self.enter_incognito_mode)
 
         act_minuta = menu.addAction("✨ Generar Minuta y Compromisos")
         act_minuta.triggered.connect(self._on_generate_summary)
@@ -311,7 +375,9 @@ class MeetingAppController:
         self.tray_icon.show()
 
     def _notify_user(self, title: str, message: str):
-        """Envía una notificación nativa de Windows en la bandeja del sistema."""
+        """Envía una notificación nativa de Windows en la bandeja del sistema (suprimida en modo incógnito)."""
+        if self.is_incognito:
+            return
         try:
             if self.tray_icon and QSystemTrayIcon.supportsMessages():
                 self.tray_icon.showMessage(
@@ -325,12 +391,28 @@ class MeetingAppController:
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
-            if self.window.isVisible():
+            if self.window.isVisible() and not self.is_incognito:
                 self.window.hide()
             else:
                 self._activate_window()
 
+    def enter_incognito_mode(self):
+        """Oculta completamente la barra flotante y suprime notificaciones para grabar en discreción total."""
+        self.is_incognito = True
+        if hasattr(self.window, "stop_confirm_popup"):
+            self.window.stop_confirm_popup.hide()
+        self.window.hide()
+        if hasattr(self, "tray_icon") and self.tray_icon:
+            self.tray_icon.setToolTip("Asistente de Reunión Local")
+        self._publish_runtime_status()
+        logger.info("Modo incógnito activado: barra oculta (restaurar desde bandeja o Widget).")
+
     def _activate_window(self):
+        if self.is_incognito:
+            self.is_incognito = False
+            if hasattr(self, "tray_icon") and self.tray_icon:
+                self.tray_icon.setToolTip("Asistente de Reunión Local (100% Offline)")
+            self._publish_runtime_status()
         self.window.showNormal()
         self.window.desktop_controller.bring_to_current_desktop_and_screen(activate=True)
 
@@ -348,6 +430,7 @@ class MeetingAppController:
                     self.state = RecordingState.IDLE
                     self.window.set_recording_state(RecordingState.IDLE, "Listo para grabar")
                     self.window.show_status_message(f"✓ IA lista ({self.transcriber.model_size})")
+                    self._publish_runtime_status()
             else:
                 self.window.show_status_message(f"✓ Modelo {self.transcriber.model_size} listo")
         else:
@@ -355,6 +438,7 @@ class MeetingAppController:
             self.state = RecordingState.IDLE
             self.window.set_recording_state(RecordingState.IDLE, "⚠️ Error IA")
             self.window.show_status_message(f"❌ Error IA: {msg}")
+            self._publish_runtime_status()
 
     def start_recording_session(self):
         """
@@ -407,8 +491,10 @@ class MeetingAppController:
         session_tx.start()
 
         self.state = RecordingState.RECORDING
+        self._recording_started_epoch = time.time()
         badge = "🔇 Grabando (Mic off)" if self.window.is_mic_muted else "🎙️ Grabando"
         self.window.set_recording_state(RecordingState.RECORDING, badge)
+        self._publish_runtime_status()
         logger.info("Sesión %s iniciada (%s, %dch).", session_tm.session_id, audio_mode, channels)
 
     def stop_recording_session(self, then_generate_summary: bool = False):
@@ -423,7 +509,9 @@ class MeetingAppController:
 
         logger.info("Deteniendo captura de audio y delegando transcripción restante a segundo plano...")
         self.state = RecordingState.STOPPING
+        self._recording_started_epoch = None
         self.window.set_recording_state(RecordingState.STOPPING, "⏳ Cerrando WAV...")
+        self._publish_runtime_status()
 
         session_tx = self.active_session_transcriber
         session_tm = self.active_transcript_manager
@@ -473,12 +561,14 @@ class MeetingAppController:
         dur = audio_meta.get("duration_formatted", "")
         badge = f"⏳ Procesando ({dur})" if dur else "⏳ Transcribiendo..."
         self.window.set_recording_state(RecordingState.STOPPED, badge)
+        self._publish_runtime_status()
         logger.info("Audio cerrado (%s). Interfaz liberada; transcripción finalizando en segundo plano.", dur)
 
     def _on_bg_transcription_done(self, result: Dict[str, Any], then_generate_summary: bool):
         """Se dispara cuando una sesión terminó de transcribir todo el audio restante en 2º plano."""
         self._pending_bg_jobs = max(0, self._pending_bg_jobs - 1)
         self.window.set_background_jobs_count(self._pending_bg_jobs)
+        self._publish_runtime_status()
 
         if result.get("error"):
             logger.error("Error en transcripción en segundo plano: %s", result["error"])
@@ -527,6 +617,7 @@ class MeetingAppController:
         paused = self.window.is_paused
         self.state = RecordingState.PAUSED if paused else RecordingState.RECORDING
         self.audio_manager.set_paused(paused)
+        self._publish_runtime_status()
 
     def _on_audio_mode_changed(self, new_mode: str):
         logger.info(f"Preferencia de modo de audio actualizada a: {new_mode}")
@@ -550,7 +641,9 @@ class MeetingAppController:
         else:
             self.window.reset_timer()
             self.state = RecordingState.IDLE
+            self._recording_started_epoch = None
             self.window.set_recording_state(RecordingState.IDLE, "Listo para grabar")
+            self._publish_runtime_status()
             logger.info("Nueva sesión lista.")
 
     def _on_generate_summary(self):
@@ -614,11 +707,12 @@ class MeetingAppController:
 
         refine_model = self.config.get("refine_model_size", "small")
         use_llm = self.config.get("post_process_llm", True)
-        glossary = self.config.get("custom_glossary", "")
+        glossary = self.glossary_manager.get_all_terms_string() or self.config.get("custom_glossary", "")
         target_tm = self.transcript_manager
 
         self.state = RecordingState.REFINING
         self.window.set_recording_state(RecordingState.REFINING, f"🎯 Refinando ({refine_model})")
+        self._publish_runtime_status()
 
         def _progress_cb(*args):
             msg = args[-1] if args else ""
@@ -652,6 +746,7 @@ class MeetingAppController:
     def _on_refine_finished(self, refined_entries: List[Dict[str, Any]]):
         self.state = RecordingState.STOPPED
         self.window.set_recording_state(RecordingState.STOPPED, f"✅ Refinado ({len(refined_entries)})")
+        self._publish_runtime_status()
         self._notify_user(
             "✅ Refinamiento completado",
             f"Transcripción refinada ({len(refined_entries)} segmentos) guardada en .md/.json."
@@ -662,6 +757,7 @@ class MeetingAppController:
         if self.state == RecordingState.REFINING:
             self.state = RecordingState.STOPPED
             self.window.set_recording_state(RecordingState.STOPPED, "⚠️ Error")
+            self._publish_runtime_status()
         self.window.show_status_message(f"❌ {err_msg}")
 
     def _on_theme_changed(self, theme_key: str):
@@ -678,6 +774,8 @@ class MeetingAppController:
 
     def quit_application(self):
         logger.info("Cerrando Asistente de Reunión...")
+        self._recording_started_epoch = None
+        self._publish_runtime_status(state_override="closed")
         try:
             self.audio_manager.stop()
             audio_meta = self.recorder.stop_recording()

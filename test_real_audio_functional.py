@@ -28,14 +28,9 @@ from audio_mixer_capture import AudioMixerCaptureManager
 
 
 def _find_real_wav(filename: str) -> str:
-    candidates = [
-        os.path.join(APP_DIR, "reuniones", filename),
-        os.path.join(r"C:\dev\08_MiniToolsAI\3_Asistente-de-reunion\reuniones", filename),
-        os.path.join(r"G:\Mi unidad\08_Programas PC\08_MiniToolsAI\3_Asistente-de-reunion\reuniones", filename),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return path
+    candidate = os.path.join(APP_DIR, "reuniones", filename)
+    if os.path.exists(candidate):
+        return candidate
     return ""
 
 

@@ -5,6 +5,7 @@ sincroniza con el archivo de audio maestro .wav y anexa la minuta ejecutiva estr
 """
 
 import os
+import re
 import time
 import json
 import difflib
@@ -12,6 +13,9 @@ import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from meeting_agent import MeetingInsightsAgent
+
+_SENTENCE_END_RE = re.compile(r"""[.?!…]["'”’)\]]*\s*$""")
+_CLAUSE_END_RE = re.compile(r"""[,;]["'”’)\]]*\s*$""")
 
 
 class TranscriptManager:
@@ -265,7 +269,7 @@ class TranscriptManager:
             except Exception as e:
                 print(f"[ERROR] Al escribir en archivo TXT de reunión: {e}")
 
-    def replace_entries(self, new_entries: List[Dict[str, Any]]):
+    def replace_entries(self, new_entries: List[Dict[str, Any]], consolidate: bool = False):
         """
         Reemplaza todas las entradas de la sesión (ej. tras refinamiento post-reunión)
         y reescribe limpiamente los archivos .md, .txt y .json.
@@ -303,6 +307,9 @@ class TranscriptManager:
                     "text": text
                 })
 
+            if consolidate and normalized:
+                normalized = self.consolidate_entries(normalized)
+
             self.entries = normalized
             self._is_finalized = False
             self._last_report = None
@@ -329,15 +336,134 @@ class TranscriptManager:
 
             self._write_json_unlocked()
 
+    @staticmethod
+    def consolidate_entries(
+        entries: List[Dict[str, Any]],
+        max_pause_gap: float = 4.0,
+        target_block_sec: float = 35.0,
+        target_block_words: int = 75,
+        hard_max_sec: float = 110.0,
+        hard_max_words: int = 220,
+    ) -> List[Dict[str, Any]]:
+        """
+        Une segmentos consecutivos del mismo hablante y canal en párrafos continuos
+        con ventana de tiempo completa [MM:SS ➔ MM:SS].
+        Solo corta intervenciones largas cuando termina una oración (o supera el tope de seguridad).
+        """
+        if not entries:
+            return []
+
+        ordered = sorted(
+            [dict(e) for e in entries if (e.get("text") or "").strip()],
+            key=lambda item: (
+                float(item.get("start_sec", item.get("start", 0.0)) or 0.0),
+                float(item.get("end_sec", item.get("end", 0.0)) or 0.0),
+            ),
+        )
+        if not ordered:
+            return []
+
+        consolidated: List[Dict[str, Any]] = []
+        current: Optional[Dict[str, Any]] = None
+
+        for raw in ordered:
+            clean_txt = re.sub(r"\s+", " ", str(raw.get("text", "")).strip())
+            if not clean_txt:
+                continue
+
+            s_sec = float(raw.get("start_sec", raw.get("start", 0.0)) or 0.0)
+            e_sec = float(raw.get("end_sec", raw.get("end", s_sec)) or s_sec)
+            if e_sec < s_sec:
+                e_sec = s_sec
+
+            speaker = raw.get("speaker") or "Participante"
+            source = raw.get("source") or ("mic" if "Tú" in speaker else "pc")
+            clock_time = raw.get("clock_time") or raw.get("timestamp") or ""
+
+            if current is None:
+                current = {
+                    "id": 1,
+                    "start": round(s_sec, 2),
+                    "end": round(e_sec, 2),
+                    "start_sec": round(s_sec, 2),
+                    "end_sec": round(e_sec, 2),
+                    "time_range": f"{TranscriptManager.format_offset(s_sec)} ➔ {TranscriptManager.format_offset(e_sec)}",
+                    "clock_time": clock_time,
+                    "timestamp": clock_time,
+                    "speaker": speaker,
+                    "source": source,
+                    "text": clean_txt,
+                }
+                continue
+
+            same_speaker = (current["speaker"] == speaker and current["source"] == source)
+            gap = max(0.0, s_sec - float(current["end_sec"]))
+            block_dur = float(current["end_sec"]) - float(current["start_sec"])
+            block_words = len(current["text"].split())
+            ends_sentence = bool(_SENTENCE_END_RE.search(current["text"]))
+            ends_clause = bool(_CLAUSE_END_RE.search(current["text"]))
+
+            should_split = False
+            if not same_speaker or gap > max_pause_gap:
+                should_split = True
+            elif ends_sentence and (
+                block_dur >= target_block_sec
+                or block_words >= target_block_words
+                or (gap >= 2.2 and block_dur >= 15.0)
+            ):
+                should_split = True
+            elif block_dur >= hard_max_sec or block_words >= hard_max_words:
+                if ends_sentence or ends_clause or gap >= 0.8 or block_dur >= hard_max_sec + 25.0:
+                    should_split = True
+
+            if should_split:
+                consolidated.append(current)
+                current = {
+                    "id": len(consolidated) + 1,
+                    "start": round(s_sec, 2),
+                    "end": round(e_sec, 2),
+                    "start_sec": round(s_sec, 2),
+                    "end_sec": round(e_sec, 2),
+                    "time_range": f"{TranscriptManager.format_offset(s_sec)} ➔ {TranscriptManager.format_offset(e_sec)}",
+                    "clock_time": clock_time,
+                    "timestamp": clock_time,
+                    "speaker": speaker,
+                    "source": source,
+                    "text": clean_txt,
+                }
+            else:
+                merged_end = max(float(current["end_sec"]), e_sec)
+                current["end"] = round(merged_end, 2)
+                current["end_sec"] = round(merged_end, 2)
+                current["time_range"] = (
+                    f"{TranscriptManager.format_offset(current['start_sec'])} ➔ "
+                    f"{TranscriptManager.format_offset(merged_end)}"
+                )
+                current["text"] = f"{current['text']} {clean_txt}".strip()
+
+        if current is not None:
+            consolidated.append(current)
+
+        for idx, item in enumerate(consolidated, start=1):
+            item["id"] = idx
+        return consolidated
+
+    def update_entries_in_memory(self, entries: List[Dict[str, Any]]):
+        """Actualiza la lista de entradas en memoria (thread-safe) previo a consolidación/escritura."""
+        with self._lock:
+            self.entries = [dict(e) for e in (entries or [])]
+
     def finalize_transcription(
         self,
         audio_metadata: Optional[Dict[str, Any]] = None,
-        deduplicate_echoes: bool = True
+        deduplicate_echoes: bool = True,
+        consolidate: bool = True,
     ) -> Dict[str, Any]:
         """
         Consolida la transcripción en paralelo al terminar todo el audio pendiente:
         - Deduplica posibles ecos entre micrófono y PC (±1.5s y similitud > 0.72).
         - Ordena cronológicamente todos los segmentos por start_sec.
+        - Consolida fragmentos consecutivos del mismo hablante en ideas/párrafos completos.
         - Reescribe .md (status='completado'), .txt y .json con metadatos del audio.
         """
         with self._lock:
@@ -374,8 +500,11 @@ class TranscriptManager:
                     float(item.get("end_sec", item.get("end", 0.0)) or 0.0),
                 )
             )
-            for idx, item in enumerate(consolidated, start=1):
-                item["id"] = idx
+            if consolidate and consolidated:
+                consolidated = self.consolidate_entries(consolidated)
+            else:
+                for idx, item in enumerate(consolidated, start=1):
+                    item["id"] = idx
 
             self.entries = consolidated
             md_body, txt_body = self._format_entries_for_files()
