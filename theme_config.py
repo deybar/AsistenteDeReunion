@@ -5,10 +5,19 @@ Diseño moderno, traslúcido y de alto contraste cinematográfico.
 
 import json
 import os
+import sys
 from typing import Dict, Any
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+if getattr(sys, "frozen", False):
+    _local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    USER_DATA_DIR = os.path.join(_local_app, "SuiteIALocal", "AsistenteDeReunion")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+    APP_DIR = USER_DATA_DIR
+    CONFIG_PATH = os.path.join(USER_DATA_DIR, "config.json")
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    USER_DATA_DIR = APP_DIR
+    CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 
 # Paletas de 5 temas elegantes de alta legibilidad
 THEMES: Dict[str, Dict[str, str]] = {
