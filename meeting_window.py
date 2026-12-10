@@ -21,6 +21,8 @@ from PyQt6.QtGui import QColor, QCursor, QPainter, QShortcut, QKeySequence
 from theme_config import THEMES, get_theme_data, save_config
 from icons import make_stroke_icon
 from window_utils import DesktopFollowController, ensure_widget_on_screen, get_screen_for_point
+from glossary_manager import GlossaryManager
+from glossary_dialog import GlossaryDialog
 
 
 class RecordingState(str, Enum):
@@ -412,9 +414,12 @@ class MeetingWindow(QWidget):
     MINI_HEIGHT = 36
     DEFAULT_WIDTH = 560
 
-    def __init__(self, config: Dict[str, Any]):
+    def __init__(self, config: Dict[str, Any], glossary_manager: Optional[GlossaryManager] = None):
         super().__init__()
         self.config = config
+        self.glossary_manager = glossary_manager if glossary_manager is not None else GlossaryManager(
+            self.config.get("glossary_library_path") or None
+        )
         self.theme_data = get_theme_data(self.config.get("theme", "dark_carbon"))
 
         self._is_dragging = False
@@ -1037,24 +1042,21 @@ class MeetingWindow(QWidget):
         self.finalize_meeting_requested.emit()
 
     def _open_glossary_dialog(self):
-        current = self.config.get("custom_glossary", "")
-        prompt = (
-            "Ingresa términos técnicos, acrónimos o nombres propios separados por coma\n"
-            "(ej. acelerómetro, PCB, LiPo, PMIC, firmware, kilohertz, nombres del equipo...):"
+        dlg = GlossaryDialog(
+            manager=self.glossary_manager,
+            theme_key=self.config.get("theme", "dark_carbon"),
         )
-        text, ok = QInputDialog.getMultiLineText(
-            self,
-            "Glosario Técnico Personalizado",
-            prompt,
-            current
-        )
-        if ok:
-            cleaned = text.strip()
-            self.config["custom_glossary"] = cleaned
-            save_config(self.config)
-            self.glossary_changed.emit(cleaned)
-            count = len([w for w in cleaned.replace("\n", ",").split(",") if w.strip()])
-            self.show_status_message(f"📖 Glosario ({count})")
+
+        def _on_lib_changed():
+            terms_str = self.glossary_manager.get_all_terms_string()
+            self.glossary_changed.emit(terms_str)
+            _, active = self.glossary_manager.get_counts()
+            self.show_status_message(f"📖 Glosario ({active})")
+
+        dlg.library_changed.connect(_on_lib_changed)
+        dlg.exec()
+        _, active = self.glossary_manager.get_counts()
+        self.show_status_message(f"📖 Glosario ({active})")
 
     def _set_refine_model_size(self, model_key: str):
         self.config["refine_model_size"] = model_key
@@ -1098,7 +1100,7 @@ class MeetingWindow(QWidget):
         act_refine.setEnabled(can_refine)
         act_refine.triggered.connect(self.refine_transcript_requested.emit)
 
-        act_glossary = menu.addAction("📖 Glosario Técnico (Términos / Nombres)...")
+        act_glossary = menu.addAction("📖 Biblioteca de Glosario (Agregar / Importar / Exportar)...")
         act_glossary.triggered.connect(self._open_glossary_dialog)
 
         refine_menu = menu.addMenu("🔬 Modelo de Refinamiento")

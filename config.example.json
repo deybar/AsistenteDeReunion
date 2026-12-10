@@ -18,6 +18,7 @@
     "post_process_llm": true,
     "refine_model_size": "small",
     "custom_glossary": "",
+    "glossary_library_path": "",
     "ollama_enabled": true,
     "ollama_model": "qwen2.5:3b",
     "ollama_url": "http://localhost:11434",

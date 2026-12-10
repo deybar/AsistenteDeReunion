@@ -80,6 +80,9 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y 
 - **Vista Miniatura y Modo Incógnito (`meeting_window.py`, `icons.py`, `main.py`):**
   - Botón de flecha (`collapse_left`) en lugar de la matriz de 6 puntos para encoger la barra a una vista miniatura (`36px`) con únicamente el punto verde reactivo al hablante (`SpeakerPulseDotWidget`) y el cronómetro sin icono de reloj; un clic la amplía de vuelta.
   - Botón e icono vectorial `"incognito"` (`Ctrl+Shift+H`) y opción de bandeja para ocultar por completo la barra y suprimir notificaciones durante la grabación, restaurable desde la bandeja del sistema o el Widget Lanzador.
+- **Biblioteca Personal de Glosario Externa Exportable/Importable (`glossary_manager.py`, `glossary_dialog.py`, `meeting_transcriber.py`):**
+  - Gestor `GlossaryManager` que almacena términos, frases y alias fonéticos fuera del repositorio (`%LOCALAPPDATA%\SuiteIALocal\asistente_reunion\biblioteca_glosario.json`), con soporte de alta individual/masiva, activación por término, importación/exportación (`.json`, `.txt`, `.csv` en modo fusionar o reemplazar), alimentación a `initial_prompt` + `hotwords` de Faster-Whisper y corrección post-ASR por alias explícitos.
+  - Paquete externo opcional de inglés técnico instalado aparte en `%LOCALAPPDATA%\SuiteIALocal\asistente_reunion\packs\biblioteca_ingles_tecnico_v1.json` (sin nombres propios ni datos confidenciales) listo para importar cuando el usuario lo decida.
 - **Telemetría de Estado en Vivo hacia Widget (`main.py`):** Publicación atómica en `%LOCALAPPDATA%\SuiteIALocal\status_asistente_reunion.json` del estado de grabación, tiempo transcurrido y modo incógnito.
 
 #### Corregido

@@ -62,6 +62,7 @@ from transcript_manager import TranscriptManager
 from meeting_agent import MeetingInsightsAgent
 from summary_dialog import MeetingSummaryDialog
 from meeting_window import MeetingWindow, RecordingState
+from glossary_manager import GlossaryManager
 
 SOCKET_NAME = "AsistenteReunion_SingleInstance_2026"
 
@@ -179,6 +180,12 @@ class MeetingAppController:
         )
         self.audio_manager.set_mic_muted(bool(self.config.get("mic_muted", False)))
 
+        # 3b. Biblioteca externa de Glosario (fuera del repositorio)
+        self.glossary_manager = GlossaryManager(
+            self.config.get("glossary_library_path") or None
+        )
+        self.glossary_manager.migrate_legacy_string(self.config.get("custom_glossary", ""))
+
         # 4. Motor base Whisper (mantiene el modelo IA y Silero VAD compartidos bajo lock)
         self.transcriber = LiveMeetingTranscriber(
             audio_queue=self.audio_queue,
@@ -192,10 +199,11 @@ class MeetingAppController:
             logger=self.transcript_manager,
             offline_diarization_enabled=bool(self.config.get("offline_diarization_enabled", True)),
             diarization_threshold=float(self.config.get("diarization_threshold", 0.58)),
+            glossary_manager=self.glossary_manager,
         )
 
         # 5. Ventana Flotante Compacta (Cápsula HUD sin texto en vivo)
-        self.window = MeetingWindow(self.config)
+        self.window = MeetingWindow(self.config, glossary_manager=self.glossary_manager)
 
         # 6. Conexión de señales
         self._connect_signals()
@@ -302,11 +310,12 @@ class MeetingAppController:
         )
 
     def _on_glossary_changed(self, glossary_text: str):
-        logger.info("Actualizando glosario técnico personalizado.")
-        self.config["custom_glossary"] = glossary_text
-        save_config(self.config)
+        logger.info("Actualizando biblioteca de glosario técnico.")
+        self.glossary_manager.load()
+        self.transcriber.set_glossary_manager(self.glossary_manager)
         self.transcriber.set_custom_glossary(glossary_text)
         if self.active_session_transcriber is not None:
+            self.active_session_transcriber.set_glossary_manager(self.glossary_manager)
             self.active_session_transcriber.set_custom_glossary(glossary_text)
 
     def _on_refine_model_changed(self, refine_model: str):
@@ -698,7 +707,7 @@ class MeetingAppController:
 
         refine_model = self.config.get("refine_model_size", "small")
         use_llm = self.config.get("post_process_llm", True)
-        glossary = self.config.get("custom_glossary", "")
+        glossary = self.glossary_manager.get_all_terms_string() or self.config.get("custom_glossary", "")
         target_tm = self.transcript_manager
 
         self.state = RecordingState.REFINING

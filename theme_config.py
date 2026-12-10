@@ -123,7 +123,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_extract_summary": True,      # Activar agente al finalizar sesión
     "post_process_llm": True,          # Pulido post-reunión con LLM tras retranscripción
     "refine_model_size": "small",      # "small", "medium", "large-v3-turbo"
-    "custom_glossary": "",             # Términos técnicos / nombres propios separados por coma
+    "custom_glossary": "",             # Legacy; migrado a biblioteca externa fuera del repo
+    "glossary_library_path": "",       # Vacío = %LOCALAPPDATA%\\SuiteIALocal\\asistente_reunion\\biblioteca_glosario.json
     "ollama_enabled": True,            # Si Ollama está disponible, usarlo opcionalmente
     "ollama_model": "qwen2.5:3b",      # Modelo ligero y preciso para Ollama
     "ollama_url": "http://localhost:11434",

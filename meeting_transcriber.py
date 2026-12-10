@@ -118,6 +118,7 @@ class LiveMeetingTranscriber:
         shared_model_lock: Optional[threading.Lock] = None,
         offline_diarization_enabled: bool = True,
         diarization_threshold: float = 0.58,
+        glossary_manager: Optional[Any] = None,
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
@@ -134,6 +135,7 @@ class LiveMeetingTranscriber:
         self.diarizer = MeetingSpeakerDiarizer(user_label=self.user_label)
         self.offline_diarization_enabled = bool(offline_diarization_enabled)
         self.diarization_threshold = float(diarization_threshold)
+        self.glossary_manager = glossary_manager
         self.custom_glossary: str = ""
 
         if shared_vad_model is not None:
@@ -179,16 +181,38 @@ class LiveMeetingTranscriber:
         """Configura un glosario opcional de términos técnicos y nombres propios para el prompt ASR."""
         self.custom_glossary = (glossary_text or "").strip()
 
+    def set_glossary_manager(self, manager: Optional[Any]):
+        """Asigna o actualiza la referencia al gestor de biblioteca externa de glosario."""
+        self.glossary_manager = manager
+
+    def _get_effective_prompt_glossary(self) -> str:
+        if self.glossary_manager is not None:
+            terms = self.glossary_manager.build_asr_prompt_terms(max_chars=520, max_terms=55)
+            if terms:
+                return terms
+        return self.custom_glossary
+
+    def _get_hotwords(self) -> Optional[str]:
+        if self.glossary_manager is not None:
+            return self.glossary_manager.build_hotwords_string(max_chars=400, max_terms=45)
+        return None
+
+    def _apply_glossary_postprocess(self, text: str) -> str:
+        if self.glossary_manager is not None and text:
+            return self.glossary_manager.apply_alias_corrections(text)
+        return text
+
     def _build_initial_prompt(self, prev_ctx: str = "") -> str:
         """Construye un initial_prompt neutro y configurable sin sesgos de dominio hardcodeados."""
+        effective_glossary = self._get_effective_prompt_glossary()
         if self.language == "en":
             base = "Accurate transcription of a professional meeting in English."
-            if self.custom_glossary:
-                base += f" Technical terms and proper nouns: {self.custom_glossary}"
+            if effective_glossary:
+                base += f" Technical terms and proper nouns: {effective_glossary}"
         else:
             base = "Transcripción precisa de una reunión profesional en español."
-            if self.custom_glossary:
-                base += f" Términos técnicos y nombres propios: {self.custom_glossary}"
+            if effective_glossary:
+                base += f" Términos técnicos y nombres propios: {effective_glossary}"
         if prev_ctx:
             return f"{base} {prev_ctx}".strip()
         return base
@@ -423,6 +447,7 @@ class LiveMeetingTranscriber:
             shared_model_lock=self._model_lock,
             offline_diarization_enabled=self.offline_diarization_enabled,
             diarization_threshold=self.diarization_threshold,
+            glossary_manager=self.glossary_manager,
         )
         session_tx.is_model_loaded = self.is_model_loaded
         session_tx.custom_glossary = self.custom_glossary
@@ -750,6 +775,7 @@ class LiveMeetingTranscriber:
             src_key = "mic" if source_type == "mic" else "pc"
             prev_ctx = self._last_context.get(src_key, "")[-160:]
             prompt_ctx = self._build_initial_prompt(prev_ctx)
+            hotwords = self._get_hotwords()
 
             with self._model_lock:
                 segments_iter, info = self.whisper_model.transcribe(
@@ -758,6 +784,7 @@ class LiveMeetingTranscriber:
                     best_of=best_of,
                     language=target_lang,
                     initial_prompt=prompt_ctx,
+                    hotwords=hotwords,
                     condition_on_previous_text=use_seg_ts,
                     without_timestamps=not use_seg_ts,
                     temperature=0.0,
@@ -774,7 +801,7 @@ class LiveMeetingTranscriber:
                 # Modo Alta Precisión en Paralelo: emitir cada sub-segmento con timestamp y diarización propios
                 prev_sub_end = 0.0
                 for seg in segments:
-                    t = seg.text.strip()
+                    t = self._apply_glossary_postprocess(seg.text.strip())
                     if not t:
                         continue
                     comp_ratio = getattr(seg, "compression_ratio", 1.0)
@@ -879,7 +906,7 @@ class LiveMeetingTranscriber:
             if not text_list:
                 return
 
-            full_text = " ".join(text_list).strip()
+            full_text = self._apply_glossary_postprocess(" ".join(text_list).strip())
             if _is_repetitive_hallucination(full_text):
                 return
             if full_text.lower() == self._last_emitted_text.get(src_key, "").lower():
@@ -1009,6 +1036,7 @@ class LiveMeetingTranscriber:
 
         target_lang = None if self.language == "auto" else self.language
         initial_prompt = self._build_initial_prompt()
+        hotwords = self._get_hotwords()
         base_clock = datetime.fromtimestamp(os.path.getmtime(wav_path))
         total_dur_sec = len(pc_audio) / 16000.0
         session_start_clock = base_clock - timedelta(seconds=total_dur_sec)
@@ -1036,6 +1064,7 @@ class LiveMeetingTranscriber:
                 beam_size=5,
                 language=target_lang,
                 initial_prompt=initial_prompt,
+                hotwords=hotwords,
                 condition_on_previous_text=True,
                 vad_filter=True,
                 temperature=0.0,
@@ -1051,7 +1080,7 @@ class LiveMeetingTranscriber:
             chan_dur = max(1.0, len(conditioned) / 16000.0)
 
             for seg in segments:
-                txt = seg.text.strip()
+                txt = self._apply_glossary_postprocess(seg.text.strip())
                 if not txt:
                     continue
                 comp_ratio = getattr(seg, "compression_ratio", 1.0)
