@@ -8,6 +8,14 @@ venv/
 env/
 *.venv/
 
+# Empaquetado / binarios locales
+dist/
+build/work/
+build/output/
+*.exe
+*.zip
+*.spec
+
 # Logs y rotación
 *.log
 *.log.*

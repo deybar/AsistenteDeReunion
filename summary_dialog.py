@@ -3,7 +3,7 @@ Ventana de Visualización de la Minuta Ejecutiva y Compromisos Detectados.
 Permite revisar, copiar al portapapeles y abrir el archivo de la reunión.
 """
 
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Callable
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTextBrowser,
@@ -13,11 +13,19 @@ from PyQt6.QtGui import QFont, QColor
 from theme_config import get_theme_data
 
 class MeetingSummaryDialog(QDialog):
-    def __init__(self, report: Dict[str, Any], filepath: str, theme_key: str = "dark_carbon", parent=None):
+    def __init__(
+        self,
+        report: Dict[str, Any],
+        filepath: str,
+        theme_key: str = "dark_carbon",
+        parent=None,
+        on_rename_speakers: Optional[Callable[[], None]] = None,
+    ):
         super().__init__(parent)
         self.report = report
         self.filepath = filepath
         self.theme_data = get_theme_data(theme_key)
+        self.on_rename_speakers = on_rename_speakers
 
         self.setWindowTitle("Minuta Ejecutiva y Compromisos de la Reunión")
         self.resize(760, 560)
@@ -94,6 +102,11 @@ class MeetingSummaryDialog(QDialog):
         self.btn_open = QPushButton("📄 Abrir Minuta (.md)", self)
         self.btn_open.clicked.connect(self._open_file)
         bottom_layout.addWidget(self.btn_open)
+
+        if callable(self.on_rename_speakers):
+            self.btn_rename = QPushButton("👥 Renombrar Participantes", self)
+            self.btn_rename.clicked.connect(self._trigger_rename)
+            bottom_layout.addWidget(self.btn_rename)
 
         bottom_layout.addStretch()
 
@@ -190,3 +203,7 @@ class MeetingSummaryDialog(QDialog):
                 os.startfile(self.filepath)
             except Exception:
                 pass
+
+    def _trigger_rename(self):
+        if callable(self.on_rename_speakers):
+            self.on_rename_speakers()

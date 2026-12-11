@@ -18,8 +18,38 @@ from logging.handlers import RotatingFileHandler
 import threading
 from typing import Dict, Any, Optional, List
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(APP_DIR)
+if "--version" in sys.argv:
+    print("AsistenteDeReunion v2.0.0")
+    sys.exit(0)
+
+if "--prepare-models" in sys.argv:
+    try:
+        from faster_whisper import WhisperModel
+        from theme_config import load_config as _load_cfg
+        from speaker_diarizer import OfflineNeuralDiarizer
+
+        _cfg = _load_cfg()
+        _model_size = _cfg.get("model_size", "small")
+        print(f"Preparando Whisper ({_model_size})...", flush=True)
+        WhisperModel(_model_size, device="cpu", compute_type="int8")
+        print("Preparando diarizador neuronal CAM++ ONNX...", flush=True)
+        OfflineNeuralDiarizer(auto_download=True)._ensure_model_file()
+        print("Modelos listos.", flush=True)
+        sys.exit(0)
+    except Exception as exc:
+        print(f"Error preparando modelos: {exc}", flush=True)
+        sys.exit(1)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if IS_FROZEN else __file__))
+if IS_FROZEN:
+    _local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    USER_DATA_DIR = os.path.join(_local_app, "SuiteIALocal", "AsistenteDeReunion")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+else:
+    USER_DATA_DIR = APP_DIR
+
+os.chdir(USER_DATA_DIR if IS_FROZEN else APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
@@ -30,7 +60,7 @@ class FlushingRotatingFileHandler(RotatingFileHandler):
         self.flush()
 
 
-LOG_FILE = os.path.join(APP_DIR, "asistente_reunion.log")
+LOG_FILE = os.path.join(USER_DATA_DIR, "asistente_reunion.log")
 log_handlers = [
     FlushingRotatingFileHandler(
         LOG_FILE,
@@ -56,11 +86,12 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 from theme_config import load_config, save_config, get_theme_data
 from audio_mixer_capture import AudioMixerCaptureManager
-from audio_recorder import AudioMeetingRecorder
+from audio_recorder import AudioMeetingRecorder, compress_audio_file
 from meeting_transcriber import LiveMeetingTranscriber
 from transcript_manager import TranscriptManager
 from meeting_agent import MeetingInsightsAgent
 from summary_dialog import MeetingSummaryDialog
+from speaker_rename_dialog import SpeakerRenameDialog
 from meeting_window import MeetingWindow, RecordingState
 from glossary_manager import GlossaryManager
 
@@ -129,6 +160,7 @@ class SignalBridge(QObject):
     summary_ready = pyqtSignal(str, dict)             # filepath, report
     refine_progress = pyqtSignal(str)
     refine_finished = pyqtSignal(list)                # refined_entries
+    audio_compressed = pyqtSignal(dict)               # info de compresión .flac/.opus
     error_occurred = pyqtSignal(str)
 
 
@@ -154,7 +186,10 @@ class MeetingAppController:
         self.recorder = AudioMeetingRecorder(sample_rate=16000, channels=1)
 
         # 2. Gestor de Datos de la sesión actual / última completada
-        self.save_dir = self.config.get("save_dir", "reuniones")
+        raw_save_dir = self.config.get("save_dir", "reuniones")
+        if IS_FROZEN and raw_save_dir == "reuniones":
+            raw_save_dir = os.path.join(USER_DATA_DIR, "reuniones")
+        self.save_dir = raw_save_dir
         self.transcript_manager = TranscriptManager(
             save_dir=self.save_dir,
             auto_create_session=False
@@ -222,6 +257,7 @@ class MeetingAppController:
         self.bridge.summary_ready.connect(self._on_summary_ready)
         self.bridge.refine_progress.connect(self._on_refine_progress)
         self.bridge.refine_finished.connect(self._on_refine_finished)
+        self.bridge.audio_compressed.connect(self._on_audio_compressed)
         self.bridge.error_occurred.connect(self._on_error_occurred)
 
         # Señales desde la ventana hacia el controlador
@@ -237,6 +273,7 @@ class MeetingAppController:
         self.window.refine_transcript_requested.connect(self._on_refine_transcript)
         self.window.glossary_changed.connect(self._on_glossary_changed)
         self.window.refine_model_changed.connect(self._on_refine_model_changed)
+        self.window.rename_speakers_requested.connect(self._on_rename_speakers)
         self.window.open_file_requested.connect(self._open_latest_file)
         self.window.open_audio_requested.connect(self._open_latest_audio)
         self.window.open_folder_requested.connect(self.transcript_manager.open_folder)
@@ -355,6 +392,9 @@ class MeetingAppController:
 
         act_minuta = menu.addAction("✨ Generar Minuta y Compromisos")
         act_minuta.triggered.connect(self._on_generate_summary)
+
+        act_rename = menu.addAction("👥 Renombrar Participantes...")
+        act_rename.triggered.connect(self._on_rename_speakers)
 
         menu.addSeparator()
 
@@ -611,6 +651,85 @@ class MeetingAppController:
         if then_generate_summary and tm is not None:
             self._generate_summary_async(tm, result.get("audio_meta"))
 
+        comp_fmt = str(self.config.get("audio_compression", "none") or "none").strip().lower()
+        target_wav = result.get("wav_path") or (tm.get_current_wav_path() if tm else None)
+        if comp_fmt in ("flac", "opus") and target_wav and os.path.exists(target_wav) and target_wav.lower().endswith(".wav"):
+            delete_orig = bool(self.config.get("delete_wav_after_compression", False))
+            audio_meta = result.get("audio_meta")
+
+            def _compress_worker():
+                comp_res = compress_audio_file(target_wav, target_format=comp_fmt, delete_original=delete_orig)
+                if comp_res and comp_res.get("filepath"):
+                    if tm is not None:
+                        tm.update_audio_file(comp_res["filepath"], audio_metadata=audio_meta)
+                    self.bridge.audio_compressed.emit(comp_res)
+
+            threading.Thread(target=_compress_worker, daemon=True).start()
+
+    def _on_audio_compressed(self, comp_res: Dict[str, Any]):
+        new_path = comp_res.get("filepath")
+        fmt = str(comp_res.get("format", "")).upper()
+        if new_path and comp_res.get("deleted_original"):
+            self.last_wav_path = new_path
+        size_mb = comp_res.get("compressed_size_mb", 0.0)
+        logger.info("Audio comprimido a %s: %s (%.2f MB)", fmt, new_path, size_mb)
+        self.window.show_status_message(f"🗜️ Audio {fmt} ({size_mb:.1f} MB)")
+
+    def _find_latest_session_json(self) -> Optional[str]:
+        base = os.path.abspath(self.save_dir or "reuniones")
+        if not os.path.isdir(base):
+            return None
+        jsons = [
+            os.path.join(base, f)
+            for f in os.listdir(base)
+            if f.lower().endswith(".json")
+        ]
+        if not jsons:
+            return None
+        return max(jsons, key=os.path.getmtime)
+
+    def _on_rename_speakers(self):
+        tm = self.active_transcript_manager or self.transcript_manager
+        latest_json = None
+        speakers: List[str] = []
+        session_label = ""
+
+        if tm is not None and tm.get_entries():
+            speakers = sorted(list(dict.fromkeys([
+                (e.get("speaker") or "").strip()
+                for e in tm.get_entries()
+                if (e.get("speaker") or "").strip()
+            ])))
+            session_label = tm.session_id or "Sesión actual"
+        else:
+            latest_json = self._find_latest_session_json()
+            if latest_json:
+                speakers = TranscriptManager.load_session_speakers(latest_json)
+                session_label = os.path.basename(latest_json)
+
+        if not speakers:
+            self.window.show_status_message("⚠️ Sin participantes")
+            return
+
+        dlg = SpeakerRenameDialog(
+            speakers=speakers,
+            session_label=session_label,
+            theme_key=self.config.get("theme", "dark_carbon"),
+            parent=self.window,
+        )
+        if dlg.exec() != SpeakerRenameDialog.DialogCode.Accepted:
+            return
+        mapping = dlg.get_mapping()
+        if not mapping:
+            return
+
+        if latest_json and (tm is None or not tm.get_entries()):
+            updated = TranscriptManager.rename_speakers_in_session_file(latest_json, mapping)
+        else:
+            updated = tm.rename_speakers(mapping, audio_metadata=self.last_audio_meta)
+        logger.info("Participantes renombrados (%d segmentos): %s", updated, mapping)
+        self.window.show_status_message(f"👥 Renombrados ({len(mapping)})")
+
     def _on_toggle_pause(self):
         if self.state not in (RecordingState.RECORDING, RecordingState.PAUSED):
             return
@@ -690,7 +809,8 @@ class MeetingAppController:
             report=report,
             filepath=filepath,
             theme_key=self.config.get("theme", "dark_carbon"),
-            parent=self.window
+            parent=self.window,
+            on_rename_speakers=self._on_rename_speakers,
         )
         dialog.exec()
 

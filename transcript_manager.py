@@ -31,6 +31,7 @@ class TranscriptManager:
         self.current_md_path: Optional[str] = None
         self.current_json_path: Optional[str] = None
         self.current_wav_path: Optional[str] = None
+        self.current_audio_path: Optional[str] = None
         self.current_txt_path: Optional[str] = None
         self.session_id: str = ""
         self.start_iso_time: str = ""
@@ -66,19 +67,26 @@ class TranscriptManager:
             return f"{h:02d}:{m:02d}:{s:02d}"
         return f"{m:02d}:{s:02d}"
 
+    def _active_audio_name(self) -> str:
+        target = self.current_audio_path or self.current_wav_path
+        if target:
+            return os.path.basename(target)
+        return f"{self.session_id}.wav"
+
     def _build_md_header(self, status: str = "en_grabacion") -> str:
+        audio_name = self._active_audio_name()
         return (
             f"---\n"
             f"session_id: \"{self.session_id}\"\n"
             f"date: \"{self.start_iso_time}\"\n"
-            f"audio_file: \"{self.session_id}.wav\"\n"
+            f"audio_file: \"{audio_name}\"\n"
             f"timeline_file: \"{self.session_id}.json\"\n"
             f"type: \"reunion_transcripcion_local\"\n"
             f"status: \"{status}\"\n"
             f"---\n\n"
             f"# 🎙️ Transcripción y Minuta de Reunión Local\n\n"
             f"> **Inicio de sesión:** `{self.start_iso_time}`  \n"
-            f"> **Audio sincronizado:** `{self.session_id}.wav`  \n"
+            f"> **Audio sincronizado:** `{audio_name}`  \n"
             f"> **Privacidad:** `100% Offline / Local en PC (Sin Nube)`\n\n"
             f"---\n\n"
             f"## 💬 Registro de Diálogo en Tiempo Real\n\n"
@@ -86,11 +94,12 @@ class TranscriptManager:
 
     def _build_txt_header(self) -> str:
         sep = "=" * 76
+        audio_name = self._active_audio_name()
         return (
             f"{sep}\n"
             f"   ASISTENTE DE REUNIÓN LOCAL - TRANSCRIPCIÓN Y NOTAS CONFIDENCIALES\n"
             f"   Inicio de sesión: {self.start_iso_time}\n"
-            f"   Archivo de Audio: {self.session_id}.wav\n"
+            f"   Archivo de Audio: {audio_name}\n"
             f"   Modo: 100% Offline / Privado (Local en PC)\n"
             f"{sep}\n\n"
         )
@@ -109,6 +118,7 @@ class TranscriptManager:
 
         # Nombres de archivos sincronizados de la sesión
         self.current_wav_path = os.path.join(self.base_dir, f"{self.session_id}.wav")
+        self.current_audio_path = self.current_wav_path
         self.current_md_path = os.path.join(self.base_dir, f"{self.session_id}.md")
         self.current_json_path = os.path.join(self.base_dir, f"{self.session_id}.json")
         self.current_txt_path = os.path.join(self.base_dir, f"{self.session_id}.txt")
@@ -170,11 +180,12 @@ class TranscriptManager:
         duration_sec = audio_metadata.get("duration_seconds", 0.0) if audio_metadata else 0.0
         duration_fmt = audio_metadata.get("duration_formatted", "00:00:00") if audio_metadata else "00:00:00"
         distinct_speakers = sorted(list(set(e["speaker"] for e in self.entries if e.get("speaker"))))
+        active_audio = self.current_audio_path or self.current_wav_path
         json_payload = {
             "session_id": self.session_id,
             "title": "Sesión de Trabajo y Reunión Local",
             "date": self.start_iso_time,
-            "audio_file": os.path.basename(self.current_wav_path) if self.current_wav_path else "",
+            "audio_file": os.path.basename(active_audio) if active_audio else "",
             "markdown_file": os.path.basename(self.current_md_path) if self.current_md_path else "",
             "duration_seconds": duration_sec,
             "duration_formatted": duration_fmt,
@@ -603,11 +614,183 @@ class TranscriptManager:
 
             return (self.current_md_path, report)
 
+    def _rewrite_session_files_unlocked(
+        self,
+        status: str = "completado",
+        audio_metadata: Optional[Dict[str, Any]] = None,
+    ):
+        """Reescribe de forma consistente .md, .txt y .json preservando entries y minuta."""
+        md_body, txt_body = self._format_entries_for_files()
+        summary_md = ""
+        summary_txt = ""
+        if self._is_finalized and self._last_report is not None:
+            agent = MeetingInsightsAgent(ollama_enabled=False)
+            summary_md = agent.format_for_markdown(self._last_report)
+            summary_txt = agent.format_for_txt(self._last_report)
+
+        if self.current_md_path:
+            try:
+                with open(self.current_md_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_md_header(status=status))
+                    f.write(md_body)
+                    if summary_md:
+                        f.write(summary_md)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al reescribir archivo .md: {e}")
+
+        if self.current_txt_path:
+            try:
+                with open(self.current_txt_path, "w", encoding="utf-8") as f:
+                    f.write(self._build_txt_header())
+                    f.write(txt_body)
+                    if summary_txt:
+                        f.write(summary_txt)
+                    f.flush()
+            except Exception as e:
+                print(f"[ERROR] Al reescribir archivo .txt: {e}")
+
+        self._write_json_unlocked(audio_metadata=audio_metadata, report=self._last_report)
+
+    def update_audio_file(
+        self,
+        new_audio_path: str,
+        audio_metadata: Optional[Dict[str, Any]] = None,
+    ):
+        """Actualiza la ruta de audio sincronizada (ej. tras compresión a .flac/.opus) en .md/.txt/.json."""
+        if not new_audio_path:
+            return
+        with self._lock:
+            self.current_audio_path = new_audio_path
+            if new_audio_path.lower().endswith(".wav"):
+                self.current_wav_path = new_audio_path
+            status = "finalizado" if self._is_finalized else "completado"
+            self._rewrite_session_files_unlocked(status=status, audio_metadata=audio_metadata)
+
+    def rename_speakers(
+        self,
+        mapping: Dict[str, str],
+        audio_metadata: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Reemplaza nombres genéricos de interlocutores (ej. 'Participante 1' -> nombre real)
+        en memoria, resumen/compromisos y archivos .md, .txt y .json de la sesión actual.
+        """
+        clean_map = {
+            str(old): str(new).strip()
+            for old, new in (mapping or {}).items()
+            if str(new).strip() and str(new).strip() != str(old)
+        }
+        if not clean_map:
+            return 0
+
+        updated = 0
+        with self._lock:
+            for entry in self.entries:
+                spk = entry.get("speaker")
+                if spk in clean_map:
+                    entry["speaker"] = clean_map[spk]
+                    updated += 1
+
+            if self._last_report:
+                for c in self._last_report.get("commitments", []) or []:
+                    if isinstance(c, dict) and c.get("assignee") in clean_map:
+                        c["assignee"] = clean_map[c["assignee"]]
+                for st in self._last_report.get("study_topics", []) or []:
+                    if isinstance(st, dict) and st.get("speaker") in clean_map:
+                        st["speaker"] = clean_map[st["speaker"]]
+
+            if updated > 0 or self._last_report:
+                status = "finalizado" if self._is_finalized else "completado"
+                self._rewrite_session_files_unlocked(status=status, audio_metadata=audio_metadata)
+
+        return updated
+
+    @staticmethod
+    def load_session_speakers(json_path: str) -> List[str]:
+        """Extrae la lista ordenada de hablantes únicos desde un archivo de sesión .json."""
+        if not json_path or not os.path.exists(json_path):
+            return []
+        try:
+            with open(json_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            ordered: List[str] = []
+            seen = set()
+            for seg in data.get("segments", []) or []:
+                spk = (seg.get("speaker") or "").strip()
+                if spk and spk not in seen:
+                    seen.add(spk)
+                    ordered.append(spk)
+            for spk in data.get("speakers", []) or []:
+                s = str(spk).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    ordered.append(s)
+            return ordered
+        except Exception:
+            return []
+
+    @staticmethod
+    def rename_speakers_in_session_file(json_path: str, mapping: Dict[str, str]) -> int:
+        """Renombra participantes en una sesión guardada en disco (.json y archivos hermanos .md/.txt)."""
+        clean_map = {
+            str(old): str(new).strip()
+            for old, new in (mapping or {}).items()
+            if str(new).strip() and str(new).strip() != str(old)
+        }
+        if not clean_map or not json_path or not os.path.exists(json_path):
+            return 0
+
+        with open(json_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+
+        updated = 0
+        for seg in data.get("segments", []) or []:
+            spk = seg.get("speaker")
+            if spk in clean_map:
+                seg["speaker"] = clean_map[spk]
+                updated += 1
+
+        summary = data.get("summary")
+        if isinstance(summary, dict):
+            for c in summary.get("commitments", []) or []:
+                if isinstance(c, dict) and c.get("assignee") in clean_map:
+                    c["assignee"] = clean_map[c["assignee"]]
+            for st in summary.get("study_topics", []) or []:
+                if isinstance(st, dict) and st.get("speaker") in clean_map:
+                    st["speaker"] = clean_map[st["speaker"]]
+
+        data["speakers"] = sorted(
+            list(set(seg.get("speaker", "") for seg in data.get("segments", []) if seg.get("speaker")))
+        )
+        tmp_json = f"{json_path}.tmp"
+        with open(tmp_json, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_json, json_path)
+
+        base, _ = os.path.splitext(json_path)
+        for ext in (".md", ".txt"):
+            sib = f"{base}{ext}"
+            if os.path.exists(sib):
+                try:
+                    with open(sib, "r", encoding="utf-8") as fh:
+                        content = fh.read()
+                    for old, new in sorted(clean_map.items(), key=lambda kv: -len(kv[0])):
+                        content = content.replace(f"{old}:", f"{new}:")
+                        content = content.replace(f"[{old}]", f"[{new}]")
+                        content = content.replace(f"— {old}", f"— {new}")
+                    with open(sib, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                except Exception as exc:
+                    print(f"[ERROR] Al actualizar hablantes en '{sib}': {exc}")
+
+        return updated
+
     def get_current_filepath(self) -> Optional[str]:
         return self.current_md_path or self.current_filepath
 
     def get_current_wav_path(self) -> Optional[str]:
-        return self.current_wav_path
+        return self.current_audio_path or self.current_wav_path
 
     def get_current_json_path(self) -> Optional[str]:
         return self.current_json_path
@@ -629,10 +812,11 @@ class TranscriptManager:
                 print(f"[ERROR] Al abrir archivo de reunión: {e}")
 
     def open_current_audio(self):
-        """Abre el archivo de audio (.wav) en el reproductor de Windows."""
-        if self.current_wav_path and os.path.exists(self.current_wav_path):
+        """Abre el archivo de audio (.wav/.flac/.opus) en el reproductor de Windows."""
+        target = self.current_audio_path or self.current_wav_path
+        if target and os.path.exists(target):
             try:
-                os.startfile(self.current_wav_path)
+                os.startfile(target)
             except Exception as e:
                 print(f"[ERROR] Al abrir audio de reunión: {e}")
 
