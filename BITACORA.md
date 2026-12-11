@@ -73,6 +73,11 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [2.0.0-dev] - 2026-12-10
+#### Añadido (Empaquetado Windows y Producción)
+- **Soporte Modo Congelado `.exe` (`theme_config.py`, `main.py`):** Persistencia segura de `config.json`, `asistente_reunion.log` y `reuniones/` bajo `%LOCALAPPDATA%\SuiteIALocal\AsistenteDeReunion` cuando corre compilado con PyInstaller, más bandera CLI `--version`.
+- **Pipeline de Compilación y GitHub Releases (`build/build_windows.py`, `build/installer.iss`, `.github/workflows/release-windows.yml`):** Generación reproducible de `AsistenteDeReunion-win64-portable.zip`, instalador individual `AsistenteDeReunion-Setup-<ver>.exe` sin permisos de Admin y `SHA256SUMS.txt` en `windows-latest`.
+
 ### [1.5.0] - 2026-12-10
 #### Añadido (Issue #1 — Renombrar Participantes y Compresión Opcional)
 - **Renombrar Participantes (`speaker_rename_dialog.py`, `transcript_manager.py`, `meeting_window.py`, `summary_dialog.py`, `main.py`):** Nuevo diálogo temático `SpeakerRenameDialog` y métodos `TranscriptManager.rename_speakers()` / `rename_speakers_in_session_file()` que actualizan hablantes, compromisos, `.md`, `.txt` y `.json` de forma sincronizada.

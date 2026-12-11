@@ -18,8 +18,20 @@ from logging.handlers import RotatingFileHandler
 import threading
 from typing import Dict, Any, Optional, List
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(APP_DIR)
+if "--version" in sys.argv:
+    print("AsistenteDeReunion v2.0.0")
+    sys.exit(0)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if IS_FROZEN else __file__))
+if IS_FROZEN:
+    _local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    USER_DATA_DIR = os.path.join(_local_app, "SuiteIALocal", "AsistenteDeReunion")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+else:
+    USER_DATA_DIR = APP_DIR
+
+os.chdir(USER_DATA_DIR if IS_FROZEN else APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
@@ -30,7 +42,7 @@ class FlushingRotatingFileHandler(RotatingFileHandler):
         self.flush()
 
 
-LOG_FILE = os.path.join(APP_DIR, "asistente_reunion.log")
+LOG_FILE = os.path.join(USER_DATA_DIR, "asistente_reunion.log")
 log_handlers = [
     FlushingRotatingFileHandler(
         LOG_FILE,
@@ -156,7 +168,10 @@ class MeetingAppController:
         self.recorder = AudioMeetingRecorder(sample_rate=16000, channels=1)
 
         # 2. Gestor de Datos de la sesión actual / última completada
-        self.save_dir = self.config.get("save_dir", "reuniones")
+        raw_save_dir = self.config.get("save_dir", "reuniones")
+        if IS_FROZEN and raw_save_dir == "reuniones":
+            raw_save_dir = os.path.join(USER_DATA_DIR, "reuniones")
+        self.save_dir = raw_save_dir
         self.transcript_manager = TranscriptManager(
             save_dir=self.save_dir,
             auto_create_session=False
